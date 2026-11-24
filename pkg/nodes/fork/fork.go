@@ -7,7 +7,11 @@ import (
 	"github.com/asaidimu/hermes/pkg/store"
 )
 
-type ForkConfig struct{}
+type ForkConfig struct {
+	// FailurePolicy (spec P0-G1): failFast (default), collect or
+	// bestEffort — how the fork reacts to a failed branch.
+	FailurePolicy string `config:"failurePolicy"`
+}
 
 var Node = nodekit.Define(nodekit.TypedDefinition[ForkConfig]{
 	Kind:        "fork",

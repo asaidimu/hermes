@@ -31,6 +31,9 @@ const (
 	// FaultDefinitiveFailure rejects the request without performing any
 	// effect and reports a permanent validation-style error.
 	FaultDefinitiveFailure FaultMode = "definitive-failure"
+	// FaultTransient fails WITHOUT performing the effect (e.g. connection
+	// refused before the request left): a transient, retryable error.
+	FaultTransient FaultMode = "transient"
 )
 
 // ScriptedResponse prescribes the provider's behaviour for one accepted
@@ -133,6 +136,13 @@ func (p *FakeProvider) Call(ctx context.Context, key string, payload any) (any, 
 			return nil, resp.Err
 		}
 		return nil, core.Permanent(errors.New("provider rejected request: validation failed"))
+	case FaultTransient:
+		// Failed before any effect: nothing recorded, transient error.
+		p.mu.Unlock()
+		if resp.Err != nil {
+			return nil, core.Transient(resp.Err)
+		}
+		return nil, core.Transient(errors.New("transient provider failure"))
 	default:
 		rec := &EffectRecord{
 			Key:      key,

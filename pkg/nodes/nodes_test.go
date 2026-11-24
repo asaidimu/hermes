@@ -101,13 +101,13 @@ func TestEffectClassification(t *testing.T) {
 		// re-performable under the same idempotency key — re-running
 		// cannot duplicate an external effect. Reconcilable: an external
 		// call whose unknown outcomes park for a status query.
-		"code":     nodekit.EffectRetrySafe, // sandbox masks IO bindings; Date/Math.random keep it non-deterministic
+		"code":     nodekit.EffectRetrySafe,    // sandbox masks IO bindings; Date/Math.random keep it non-deterministic
 		"database": nodekit.EffectReconcilable, // writes to external storage
-		"delay":    nodekit.EffectRetrySafe, // wall-clock wait; re-running the wait is safe
+		"delay":    nodekit.EffectRetrySafe,    // wall-clock wait; re-running the wait is safe
 		"http":     nodekit.EffectReconcilable, // real network call
 		"query":    nodekit.EffectReconcilable, // reads external state that can change between replays
-		"trigger":  nodekit.EffectPure, // deterministic config-seeded state
-		"pause":    nodekit.EffectRetrySafe, // watch registration is re-performable
+		"trigger":  nodekit.EffectPure,         // deterministic config-seeded state
+		"pause":    nodekit.EffectRetrySafe,    // watch registration is re-performable
 		// The pipeline-ref STEP is a no-op (the referenced pipeline runs
 		// at stage level with its own steps' classifications); the node
 		// itself is pure. Composite inheritance happens where it matters:

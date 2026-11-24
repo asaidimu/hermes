@@ -513,6 +513,13 @@ func BuildDistributeStage(
 	}
 
 	// --- Setup stage: runs node logic, stores items for DynamicPipelines ---
+	// The setup router advances into the fan-out stage (nodeID__pipelines);
+	// the item children (inject + body) are generated per element by the
+	// DynamicPipelines closure below. Jumping to bodyStages[0] — the raw
+	// body's first stage, which is not a stage of THIS sub-pipeline — was a
+	// latent dead path: no in-tree test or example ever executed a compiled
+	// distribute end to end, so the "target stage not found" failure was
+	// invisible until the P0-G1 gate drove it.
 	setupStage := pipeline.Stage{
 		ID:    nodeID + "__setup",
 		Label: def.Label + " (setup)",
@@ -521,7 +528,7 @@ func BuildDistributeStage(
 			if len(bodyStages) == 0 {
 				return pipeline.RoutingInstruction{}, nil
 			}
-			return pipeline.Jump(bodyStages[0].ID), nil
+			return pipeline.Jump(nodeID + "__pipelines"), nil
 		},
 	}
 
@@ -603,13 +610,15 @@ func BuildDistributeStage(
 			return subPipelines
 		},
 		PipelinesRouter: func(ctx context.Context, state map[string]any, results []pipeline.PipelineRunResult, st store.Store) (pipeline.RoutingInstruction, error) {
-			next := pipeline.Advance()
-			if target := resolveHandle("done"); target != "" {
-				next = pipeline.Jump(target)
-			}
+			// The fan-out stage is the LAST stage of the distribute
+			// sub-pipeline: continuing means ADVANCE (the sub-pipeline
+			// ends; the outer router performs the real "done" routing).
+			// Jumping to the outer target from here evaluated against THIS
+			// sub-pipeline's stages and failed with "target stage not
+			// found" — invisible until the P0-G1 gate drove it.
 			// P0-G1: one failing item of five decides per policy — the
 			// failure is never swallowed.
-			return applyBranchPolicy(ctx, nodeID+"__pipelines", config, results, st, next)
+			return applyBranchPolicy(ctx, nodeID+"__pipelines", config, results, st, pipeline.Advance())
 		},
 	}
 

@@ -111,7 +111,14 @@ func CauseMessage(err error) string {
 		}
 		type unwrapper interface{ Unwrap() error }
 		if u, ok := err.(unwrapper); ok {
-			err = u.Unwrap()
+			next := u.Unwrap()
+			if next == nil {
+				// The wrapper IS the root (e.g. a goja exception wraps no
+				// cause): unwrapping to nil must return the wrapper's own
+				// message, not dereference the nil.
+				return err.Error()
+			}
+			err = next
 			continue
 		}
 		return err.Error()

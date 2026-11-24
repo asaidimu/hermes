@@ -10,6 +10,9 @@ import (
 type DistributeConfig struct {
 	ItemsKey string `config:"itemsKey" anansi:"default=items"`
 	ItemKey  string `config:"itemKey"  anansi:"default=item"`
+	// FailurePolicy (spec P0-G1): failFast (default), collect or
+	// bestEffort — how the fan-out reacts to a failed item.
+	FailurePolicy string `config:"failurePolicy"`
 }
 
 var Node = nodekit.Define(nodekit.TypedDefinition[DistributeConfig]{

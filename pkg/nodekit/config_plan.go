@@ -39,6 +39,15 @@ func newNodeConfigPlan(def NodeDefinition, raw map[string]any) *nodeConfigPlan {
 	p.rs = rs
 	p.dynamic = containsInterpolation(raw)
 	if !p.dynamic {
+		if rs == nil {
+			// Schema-less raw definition: no coercion, no defaults — the
+			// config passes through as authored (deep-copied like the
+			// coerced path so the plan owns its copy).
+			if raw != nil {
+				p.static = deepCopyAny(raw).(map[string]any)
+			}
+			return p
+		}
 		// Coerce once. The raw map is deep-copied first: the plan outlives
 		// the caller's config reference and CoerceConfig must not share
 		// structure with it (defs may be reused across workflows).

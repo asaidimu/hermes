@@ -238,8 +238,13 @@ func (d *NodeDefinition) ensureValidator() error {
 
 // CompileConfigSchema compiles a node's ConfigSchema (an anansi schema) through
 // the anansi schema compiler, producing the resolved field descriptors used for
-// config coercion and defaults.
+// config coercion and defaults. A nil/empty schema (raw NodeDefinitions
+// without ConfigSchema) resolves to a nil schema — the plan then passes the
+// config through unchanged instead of failing every execution.
 func CompileConfigSchema(raw json.RawMessage) (*definition.ResolvedSchema, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
 	sc, err := definition.FromJSON(raw)
 	if err != nil {
 		return nil, err

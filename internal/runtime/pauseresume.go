@@ -168,16 +168,30 @@ func (rt *WorkflowRuntime) Resume(runID string, payload map[string]any) RunResul
 	// frontend timeline).
 	bus := rt.bus.Scope(events.EventPath{}.Append("pipeline", runID, pdef.Label))
 
+	// Record the resume BEFORE rebuilding: the replayer resolves the
+	// pause's branch from this entry's reason (P0-G3), so it must exist
+	// when the rebuild walks the log. The entry's StageID is the
+	// effective branch (already selected above).
+	rerunIndex := rt.nextRerunIndex(context.Background(), runID)
+	if rt.actionLog != nil {
+		resumePayload, _ := json.Marshal(map[string]any{
+			"reason": ckpt.ResumeReason,
+		})
+		rt.actionLog.Append(context.Background(), actionlog.Entry{
+			RunID:      runID,
+			RerunIndex: rerunIndex,
+			PipelineID: paused.pipelineID,
+			Kind:       actionlog.KindResumed,
+			Type:       "pipeline:resumed",
+			StageID:    ckpt.ResumeAt.Stage,
+			Payload:    resumePayload,
+		})
+	}
+
 	// R.4: recovery.go is the single decision point — capability by data
 	// (log entries for this run), rebuild attempt, logged checkpoint
 	// fallback. Resume itself no longer decides anything.
 	rebuild := rt.rebuildCapability(context.Background(), runID, record, pdef)
-
-	// Advance the rerun index for this attempt — see the resolved
-	// #review-20260910-006 note on executePipeline's rerunIndex seed above
-	// for why this must be recomputed here rather than reused. S.2: the
-	// index derives from the log (nextRerunIndex) — no RAM copy.
-	rerunIndex := rt.nextRerunIndex(context.Background(), runID)
 
 	runCtx, rebuiltStoreUsed := rt.resumeRunContext(context.Background(), runID, pdef, st, bus, ckpt, rebuild, rerunIndex, pipeline.WorkflowFingerprint(record.workflow))
 
@@ -203,23 +217,8 @@ func (rt *WorkflowRuntime) Resume(runID string, payload map[string]any) RunResul
 		}
 	}
 
-	// Record the resume in the action log so the Replayer knows this run
-	// is no longer paused. P0-G3: the reason rides in the payload so
-	// replay resolves the same branch the runtime took.
-	if rt.actionLog != nil {
-		resumePayload, _ := json.Marshal(map[string]any{
-			"reason": ckpt.ResumeReason,
-		})
-		rt.actionLog.Append(context.Background(), actionlog.Entry{
-			RunID:      runID,
-			RerunIndex: rerunIndex,
-			PipelineID: paused.pipelineID,
-			Kind:       actionlog.KindResumed,
-			Type:       "pipeline:resumed",
-			StageID:    ckpt.ResumeAt.Stage,
-			Payload:    resumePayload,
-		})
-	}
+	// (The resume entry was appended BEFORE the rebuild — see the note
+	// above: the replayer needs the reason to resolve the branch.)
 
 	// The rebuilt store was adopted as the canonical store above (see the
 	// resolved #review-20260910-002 note): st, rt.stores[runID], and the

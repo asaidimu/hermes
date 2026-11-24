@@ -19,6 +19,9 @@ type PauseConfig struct {
 	// CronOutcome (spec P0-G3): which branch a cron auto-resume follows —
 	// "onResume" (default) or "onTimeout".
 	CronOutcome string `config:"cronOutcome"`
+	// Cron (spec P0-G3): a cron expression ("@every 1s") that auto-resumes
+	// the pause even without an event, following CronOutcome.
+	Cron string `config:"cron"`
 }
 
 // @note #review-20260827-003 todo P2 resolved status=resolved priority=P2 tags=#review,#refactoring,#typesafety : Migrate pause node from untyped NodeDefinition to TypedDefinition[PauseConfig]
@@ -177,7 +180,11 @@ var Node = nodekit.Define(nodekit.TypedDefinition[PauseConfig]{
 		}
 
 		// No buffered event, no timeout - pause the pipeline
-		return pipeline.PauseForEvent("__pause__", time.Duration(nCtx.Config.Timeout)*time.Millisecond), nil
+		inst := pipeline.PauseForEvent("__pause__", time.Duration(nCtx.Config.Timeout)*time.Millisecond)
+		if nCtx.Config.Cron != "" {
+			inst.Cron = nCtx.Config.Cron
+		}
+		return inst, nil
 	},
 })
 

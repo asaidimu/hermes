@@ -274,94 +274,100 @@ func ExecuteStageSteps(
 			controls.crash(CrashAfterIntent)
 		}
 
-		for attempt := 0; attempt <= retries; attempt++ {
-			if stageCtx.Err() != nil {
-				stepErr = stageCtx.Err()
-				break
-			}
-
-			stepAttemptCtx := stageCtx
-			var stepCancel context.CancelFunc
-			if step.Timeout > 0 {
-				stepAttemptCtx, stepCancel = context.WithTimeout(stageCtx, step.Timeout)
-			}
-
-			// @note #review-20260910-009 issue P2 resolved status=resolved priority=P2 tags=#review,#concurrency,#api : Actions executed while the store read lock was held — Store.Update from an action self-deadlocked
-			// @author hermes-review
-			//
-			// Resolved: the action runs on a DEEP-COPIED snapshot, OUTSIDE the
-			// store lock (full contract retained from the pre-effect-safety body).
-			var stateCopy map[string]any
-			snapshotErr := st.Read(func(state map[string]any) error {
-				stateCopy = store.DeepCopyMap(state)
-				return nil
-			})
-			if snapshotErr == nil {
-				mutator, stepErr = executeStepAttempt(stepAttemptCtx, pCtx, *step, stateCopy)
-			} else {
-				stepErr = snapshotErr
-			}
-			if stepCancel != nil {
-				stepCancel()
-			}
-
-			if stepErr == nil {
-				break
-			}
-
-			// --- Error classification (spec P1-G5) --------------------------------
-			// Only transient errors are retried. Ambiguous outcomes park
-			// reconcilable/irreversible effects; permanent errors fail
-			// immediately. Pure and retry-safe steps keep the legacy
-			// retry-any-error semantics (their re-execution is safe).
-			if effectful {
-				class := controls.classifier()(stepErr, effectClass)
-				if class == core.ClassPermanent {
+		// Attempts run ONLY when no pre-loop error is set: a failed
+		// intent append (fail-closed, INV-6) or an open-intent park (INV-3)
+		// must skip the action entirely. Attempt failures inside the loop
+		// continue naturally (the loop condition never inspects stepErr).
+		if stepErr == nil {
+			for attempt := 0; attempt <= retries; attempt++ {
+				if stageCtx.Err() != nil {
+					stepErr = stageCtx.Err()
 					break
 				}
-				if class == core.ClassAmbiguous && effectClass.ReconcilesOnUnknown() {
-					stepErr = &NeedsReconciliationError{
-						RunID:       runID,
-						PipelineID:  pipelineID,
-						StageID:     stage.ID,
-						StepID:      sID,
-						Key:         key,
-						EffectClass: effectClass,
-						Cause:       stepErr,
-					}
-					break
-				}
-			}
 
-			if attempt < retries {
-				logger.Warn(fmt.Sprintf("Step %s failed (attempt %d/%d), retrying: %v", sID, attempt+1, retries+1, stepErr))
-				bus.Emit(stageCtx, "step:retry", events.PipelineEvent{
-					RunID:      runID,
-					PipelineID: pipelineID,
-					Path:       stepPath,
-					Payload: map[string]any{
-						"stepId":  sID,
-						"attempt": attempt + 1,
-						"error":   stepErr.Error(),
-					},
+				stepAttemptCtx := stageCtx
+				var stepCancel context.CancelFunc
+				if step.Timeout > 0 {
+					stepAttemptCtx, stepCancel = context.WithTimeout(stageCtx, step.Timeout)
+				}
+
+				// @note #review-20260910-009 issue P2 resolved status=resolved priority=P2 tags=#review,#concurrency,#api : Actions executed while the store read lock was held — Store.Update from an action self-deadlocked
+				// @author hermes-review
+				//
+				// Resolved: the action runs on a DEEP-COPIED snapshot, OUTSIDE the
+				// store lock (full contract retained from the pre-effect-safety body).
+				var stateCopy map[string]any
+				snapshotErr := st.Read(func(state map[string]any) error {
+					stateCopy = store.DeepCopyMap(state)
+					return nil
 				})
-				if actLog != nil {
-					payload, _ := json.Marshal(map[string]any{
-						"stepId":  sID,
-						"attempt": attempt + 1,
-					})
-					actLog.Append(stageCtx, actionlog.Entry{
+				if snapshotErr == nil {
+					mutator, stepErr = executeStepAttempt(stepAttemptCtx, pCtx, *step, stateCopy)
+				} else {
+					stepErr = snapshotErr
+				}
+				if stepCancel != nil {
+					stepCancel()
+				}
+
+				if stepErr == nil {
+					break
+				}
+
+				// --- Error classification (spec P1-G5) --------------------------------
+				// Only transient errors are retried. Ambiguous outcomes park
+				// reconcilable/irreversible effects; permanent errors fail
+				// immediately. Pure and retry-safe steps keep the legacy
+				// retry-any-error semantics (their re-execution is safe).
+				if effectful {
+					class := controls.classifier()(stepErr, effectClass)
+					if class == core.ClassPermanent {
+						break
+					}
+					if class == core.ClassAmbiguous && effectClass.ReconcilesOnUnknown() {
+						stepErr = &NeedsReconciliationError{
+							RunID:       runID,
+							PipelineID:  pipelineID,
+							StageID:     stage.ID,
+							StepID:      sID,
+							Key:         key,
+							EffectClass: effectClass,
+							Cause:       stepErr,
+						}
+						break
+					}
+				}
+
+				if attempt < retries && stepErr != nil {
+					logger.Warn(fmt.Sprintf("Step %s failed (attempt %d/%d), retrying: %v", sID, attempt+1, retries+1, stepErr))
+					bus.Emit(stageCtx, "step:retry", events.PipelineEvent{
 						RunID:      runID,
-						RerunIndex: rerunIndex,
 						PipelineID: pipelineID,
-						Kind:       actionlog.KindStepRetry,
-						Type:       "step:retry",
-						StageID:    stage.ID,
-						StepID:     sID,
-						Payload:    payload,
-						Error:      stepErr.Error(),
-						Attempt:    attempt + 1,
+						Path:       stepPath,
+						Payload: map[string]any{
+							"stepId":  sID,
+							"attempt": attempt + 1,
+							"error":   stepErr.Error(),
+						},
 					})
+					if actLog != nil {
+						payload, _ := json.Marshal(map[string]any{
+							"stepId":  sID,
+							"attempt": attempt + 1,
+						})
+						actLog.Append(stageCtx, actionlog.Entry{
+							RunID:      runID,
+							RerunIndex: rerunIndex,
+							PipelineID: pipelineID,
+							Kind:       actionlog.KindStepRetry,
+							Type:       "step:retry",
+							StageID:    stage.ID,
+							StepID:     sID,
+							Payload:    payload,
+							Error:      stepErr.Error(),
+							Attempt:    attempt + 1,
+						})
+					}
 				}
 			}
 		}
@@ -590,7 +596,7 @@ func ExecuteStageSteps(
 		return core.NewSystemError(
 			core.ErrCodeExecutionFailed,
 			fmt.Sprintf("%d step%s failed in %s:%s: %s", len(stepErrs), suffix, stage.Label, stage.ID, strings.Join(msgs, ", ")),
-		)
+		).WithCause(stepErrs[0])
 	}
 
 	// Atomic commit of all step mutators to store
