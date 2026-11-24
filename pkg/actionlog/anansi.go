@@ -30,6 +30,16 @@ type FoldSnapshotDoc struct {
 	Data       string `anansi:"data"` // full FoldSnapshot JSON
 }
 
+// ChainHeadDoc (P4-G2) persists a run's chain anchor: one document per
+// run, keyed by runId, written at durability milestones (terminal fact,
+// pause) — never per append.
+type ChainHeadDoc struct {
+	document.DocumentModel
+	RunID    string `anansi:"runId"`
+	Length   uint64 `anansi:"length"`
+	HeadHash string `anansi:"headHash"`
+}
+
 // LogEntry is the persisted representation of ONE action log entry.
 // One document per entry, keyed by (runId, rerunIndex, seq) — the
 // append is a single INSERT (O(1) tail write), and All is an ordered
@@ -82,7 +92,13 @@ func NewAnansiStore(ctx context.Context, persist base.Persistence, collectionNam
 		return nil, err
 	}
 
-	return &AnansiStore{models: models, snapshots: snapModels}, nil
+	// P4-G2: the chain-head side collection (one anchor document per run).
+	headModels, err := ensureCollection[*ChainHeadDoc](ctx, persist, collectionName+"_chain_heads", &ChainHeadDoc{})
+	if err != nil {
+		return nil, err
+	}
+
+	return &AnansiStore{models: models, snapshots: snapModels, heads: headModels}, nil
 }
 
 // ensureCollection extracts the DTO schema, creates the collection when
@@ -214,6 +230,9 @@ type runKey struct {
 type seqShard struct {
 	mu    sync.Mutex
 	nexts map[runKey]uint64
+	// lastHash (P4-G2): (runID, idx) -> hash of the attempt's last
+	// appended entry, so Append can chain without a DB read.
+	lastHash map[runKey]string
 }
 
 // seqShardCount is the lock-striping width for seq assignment. Stripes
@@ -237,7 +256,9 @@ type AnansiStore struct {
 	models *anansicollection.ModelCollection[*LogEntry]
 	// snapshots (v2.1 H2.1): the FoldSnapshotStore side collection.
 	snapshots *anansicollection.ModelCollection[*FoldSnapshotDoc]
-	shards    [seqShardCount]seqShard
+	// heads (P4-G2): the chain-anchor side collection.
+	heads  *anansicollection.ModelCollection[*ChainHeadDoc]
+	shards [seqShardCount]seqShard
 
 	// writeMu serializes the DB write itself. The INSERT is the only
 	// critical section — the expensive work (seq assignment, marshal)
@@ -254,6 +275,8 @@ var _ RunEnumerator = (*AnansiStore)(nil)
 var _ FoldSnapshotStore = (*AnansiStore)(nil)
 var _ UsageReporter = (*AnansiStore)(nil)
 var _ LogPruner = (*AnansiStore)(nil)
+var _ IntentReader = (*AnansiStore)(nil)
+var _ ChainAnchoring = (*AnansiStore)(nil)
 
 // shardFor returns the seq-assignment shard for a run.
 func (s *AnansiStore) shardFor(runID string) *seqShard {
@@ -315,6 +338,9 @@ func (s *AnansiStore) Append(ctx context.Context, entry Entry) (uint64, error) {
 	if entry.RerunIndex < 0 {
 		return 0, fmt.Errorf("action log entry rejected: RerunIndex %d is negative for run %s", entry.RerunIndex, entry.RunID)
 	}
+	if err := validateAttributes(entry.Attributes); err != nil {
+		return 0, err
+	}
 
 	if entry.Timestamp.IsZero() {
 		entry.Timestamp = time.Now().UTC()
@@ -327,12 +353,29 @@ func (s *AnansiStore) Append(ctx context.Context, entry Entry) (uint64, error) {
 	key := runKey{runID: entry.RunID, rerunIndex: entry.RerunIndex}
 	shard := s.shardFor(entry.RunID)
 	shard.mu.Lock()
+	if shard.nexts == nil {
+		shard.nexts = make(map[runKey]uint64)
+		shard.lastHash = make(map[runKey]string)
+	}
 	seq, err := s.nextSeqLocked(ctx, key)
 	if err != nil {
 		shard.mu.Unlock()
 		return 0, err
 	}
+
+	// P4-G2: chain onto this attempt's last hash, or — when opening a new
+	// attempt — the previous attempt's persisted last entry.
+	prevHash := shard.lastHash[key]
+	if seq == 1 && entry.RerunIndex > 0 {
+		if prev, perr := s.lastEntryHash(ctx, entry.RunID, entry.RerunIndex-1); perr == nil {
+			prevHash = prev
+		}
+	}
+	entry.PrevHash = prevHash
+	entry.Hash = chainHash(entry, prevHash)
+
 	shard.nexts[key] = seq + 1
+	shard.lastHash[key] = entry.Hash
 	shard.mu.Unlock()
 
 	entry.Seq = seq
@@ -356,6 +399,82 @@ func (s *AnansiStore) Append(ctx context.Context, entry Entry) (uint64, error) {
 	}
 
 	return entry.Seq, nil
+}
+
+// lastEntryHash returns the chain hash of a run attempt's final persisted
+// entry ("" when the attempt has no entries). Used to chain a new attempt's
+// first entry onto the previous attempt's tail.
+func (s *AnansiStore) lastEntryHash(ctx context.Context, runID string, rerunIndex int) (string, error) {
+	q := query.NewQueryBuilder().
+		Where("runId").Eq(runID).
+		Where("rerunIndex").Eq(rerunIndex).
+		OrderByDesc("seq").
+		Limit(1).
+		Build()
+	docs, err := s.models.Read(ctx, &q)
+	if err != nil {
+		return "", err
+	}
+	if len(docs) == 0 {
+		return "", nil
+	}
+	var e Entry
+	if err := json.Unmarshal([]byte(docs[0].Data), &e); err != nil {
+		return "", err
+	}
+	return e.Hash, nil
+}
+
+// headDocID derives the deterministic document ID for a run's chain
+// anchor.
+func headDocID(runID string) string {
+	name := actionLogNamespace.String() + ":chainhead:" + runID
+	return uuid7Layout(sha1.Sum([]byte(name)))
+}
+
+// AnchorChain implements ChainAnchoring (P4-G2): recomputes the run's
+// stitched tail and upserts the anchor document.
+func (s *AnansiStore) AnchorChain(ctx context.Context, runID string) (ChainHead, error) {
+	entries, err := stitchedEntries(ctx, s, runID)
+	if err != nil {
+		return ChainHead{}, err
+	}
+	head := ChainHead{RunID: runID}
+	if len(entries) > 0 {
+		head.Length = uint64(len(entries))
+		head.HeadHash = entries[len(entries)-1].Hash
+	}
+
+	id := headDocID(runID)
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_ = s.heads.DeleteByID(ctx, id) // absent is fine
+	model := document.New(&ChainHeadDoc{
+		RunID:    runID,
+		Length:   head.Length,
+		HeadHash: head.HeadHash,
+	})
+	model.ID = id
+	if _, err := s.heads.Create(ctx, model); err != nil {
+		return ChainHead{}, err
+	}
+	return head, nil
+}
+
+// ReadChainHead implements ChainAnchoring for the durable log.
+func (s *AnansiStore) ReadChainHead(ctx context.Context, runID string) (ChainHead, bool, error) {
+	q := query.NewQueryBuilder().
+		Where("runId").Eq(runID).
+		Limit(1).
+		Build()
+	docs, err := s.heads.Read(ctx, &q)
+	if err != nil {
+		return ChainHead{}, false, err
+	}
+	if len(docs) == 0 {
+		return ChainHead{}, false, nil
+	}
+	return ChainHead{RunID: docs[0].RunID, Length: docs[0].Length, HeadHash: docs[0].HeadHash}, true, nil
 }
 
 // Historical note (kept for the record, #review-20260910-014): the store

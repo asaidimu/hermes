@@ -42,6 +42,17 @@ const (
 	KindStepFailed    EntryKind = "step_failed"
 	KindStepRetry     EntryKind = "step_retry"
 
+	// Effectful step bracket (spec P1-G2): every effectful step first
+	// appends a step_intent carrying its idempotency key (INV-1: no
+	// effect without a durable intent record first), and appends exactly
+	// one step_outcome when its outcome is definitively known. The intent
+	// stays "open" until the outcome lands; an open intent after a crash
+	// or an ambiguous error is what drives reconciliation (P1-G5/P1-G8).
+	// KindStepCompleted/KindStepFailed remain the generic observability
+	// records; the intent/outcome pair is the effect-safety bracket.
+	KindStepIntent  EntryKind = "step_intent"
+	KindStepOutcome EntryKind = "step_outcome"
+
 	// Effectful step outcomes: S.1 (plan Phase 5) — the former
 	// KindEffectCompleted/KindEffectFailed duplicates are deleted;
 	// KindStepCompleted / KindStepFailed are the only completion
@@ -92,6 +103,22 @@ type Entry struct {
 	// existed read as empty, and every consumer treats empty as "check
 	// skipped" — never as drift.
 	DefHash string `json:"defHash,omitempty"`
+	// IdempotencyKey (spec P1-G2/P1-G3): the deterministic, visit-aware
+	// key of the effect this entry brackets. Set on KindStepIntent and
+	// KindStepOutcome entries; empty on everything else.
+	IdempotencyKey string `json:"idempotencyKey,omitempty"`
+	// Attributes (spec PE-G5): small typed key-value pairs nodes and
+	// hooks attach to entries. The engine records and indexes them
+	// without interpreting them; size-limited at Append (see
+	// MaxAttributeBytes).
+	Attributes map[string]string `json:"attrs,omitempty"`
+	// Hash / PrevHash (spec P4-G2): the tamper-evident chain. Hash is the
+	// SHA-256 of the entry's canonical form chained onto PrevHash; the
+	// chain continues across rerun attempts (the first entry of attempt N
+	// chains onto the last entry of attempt N-1). Entries written before
+	// the chain existed have empty values and are treated as unchained.
+	Hash     string `json:"hash,omitempty"`
+	PrevHash string `json:"prevHash,omitempty"`
 }
 
 // Store is the persistence interface for action log entries. Implementations
@@ -212,6 +239,11 @@ type MemoryActionLog struct {
 	mu      sync.Mutex
 	entries map[string]map[int][]Entry // runID -> rerunIndex -> entries
 	seqs    map[string]map[int]uint64  // runID -> rerunIndex -> next seq
+	// lastHashes (P4-G2) chains the in-memory log: (runID, idx) -> hash
+	// of that attempt's last appended entry.
+	lastHashes map[string]map[int]string
+	// heads (P4-G2): per-run chain anchors written by AnchorChain.
+	heads map[string]ChainHead
 	// snapshots (v2.1 H2.1): the FoldSnapshotStore side cache. Lost with
 	// the process exactly like the entries themselves — a memory log has
 	// no durability to accelerate.
@@ -221,8 +253,10 @@ type MemoryActionLog struct {
 // NewMemoryActionLog creates a new in-memory action log.
 func NewMemoryActionLog() *MemoryActionLog {
 	return &MemoryActionLog{
-		entries: make(map[string]map[int][]Entry),
-		seqs:    make(map[string]map[int]uint64),
+		entries:    make(map[string]map[int][]Entry),
+		seqs:       make(map[string]map[int]uint64),
+		lastHashes: make(map[string]map[int]string),
+		heads:      make(map[string]ChainHead),
 	}
 }
 
@@ -240,11 +274,31 @@ func (m *MemoryActionLog) Append(_ context.Context, entry Entry) (uint64, error)
 	if m.entries[runID] == nil {
 		m.entries[runID] = make(map[int][]Entry)
 		m.seqs[runID] = make(map[int]uint64)
+		m.lastHashes[runID] = make(map[int]string)
 	}
 
 	nextSeq := m.seqs[runID][rerunIdx] + 1
 	entry.Seq = nextSeq
+
+	if err := validateAttributes(entry.Attributes); err != nil {
+		return 0, err
+	}
+
+	// P4-G2: chain onto the previous entry — the last of this attempt,
+	// or the last of the PREVIOUS attempt when opening a new one.
+	if nextSeq > 1 {
+		prev := m.entries[runID][rerunIdx]
+		entry.PrevHash = prev[len(prev)-1].Hash
+	} else if rerunIdx > 0 {
+		prev := m.entries[runID][rerunIdx-1]
+		if len(prev) > 0 {
+			entry.PrevHash = prev[len(prev)-1].Hash
+		}
+	}
+	entry.Hash = chainHash(entry, entry.PrevHash)
+
 	m.seqs[runID][rerunIdx] = nextSeq
+	m.lastHashes[runID][rerunIdx] = entry.Hash
 	m.entries[runID][rerunIdx] = append(m.entries[runID][rerunIdx], entry)
 	return nextSeq, nil
 }

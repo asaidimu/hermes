@@ -24,6 +24,25 @@ const (
 	// registered workflow's structural fingerprint no longer matches the one
 	// the run was recorded under (Options.DefinitionPolicy "require-same").
 	ErrCodeDefinitionDrift = "DEFINITION_DRIFT"
+	// ErrCodeLogWriteFailed (spec P1-G1): a durable action-log append the
+	// step path needed failed; under the fail-closed log policy the step
+	// aborts before performing its effect (INV-6: if an effectful log write
+	// fails, the effect does not happen).
+	ErrCodeLogWriteFailed = "LOG_WRITE_FAILED"
+	// ErrCodeNeedsReconciliation (spec P1-G5/P1-G8): a step's outcome is
+	// unknown (ambiguous error, or a failed outcome append); the run parks
+	// as needs-reconciliation until the reconciler returns a definitive
+	// result. Never retried blindly (INV-3).
+	ErrCodeNeedsReconciliation = "NEEDS_RECONCILIATION"
+	// ErrCodeNeedsAttention (spec P3-G3): attempts exhausted or the run
+	// deadline passed; the run parks for an operator.
+	ErrCodeNeedsAttention = "NEEDS_ATTENTION"
+	// ErrCodeUnauthorized (spec PE-G2): an effect was denied by the
+	// configured authoriser, or a resume actor was refused.
+	ErrCodeUnauthorized = "UNAUTHORIZED"
+	// ErrInstanceLock (spec P4-G3): another runtime instance holds the
+	// lease on the same durable store.
+	ErrInstanceLock = "INSTANCE_LOCKED"
 )
 
 // Standard Predefined Errors
