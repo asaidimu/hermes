@@ -15,7 +15,7 @@ type CodeConfig struct {
 
 var Node = nodekit.Define(nodekit.TypedDefinition[CodeConfig]{
 	Kind:        "code",
-	Effect:      nodekit.EffectSideEffecting,
+	Effect:      nodekit.EffectRetrySafe, // JS sandbox masks IO bindings; Date/Math.random stay non-deterministic
 	Label:       "JavaScript Code",
 	Description: "Execute custom JS transformations on the workflow state.",
 	Type:        "executable",

@@ -120,6 +120,10 @@ func (r *RunContextImpl) handlePause(ctx context.Context, stage Stage, pauseInst
 		WaitMode:      pauseInst.WaitMode,
 		Timeout:       pauseInst.Timeout.Milliseconds(),
 		Cron:          pauseInst.Cron,
+		// P0-G3: the pause records BOTH branches so a later resume can
+		// pick the right one by its reason — event vs timeout vs cron.
+		TimeoutResumeStage: pauseInst.TimeoutResumeStage,
+		CronOutcome:        pauseInst.CronOutcome,
 	}
 
 	// @note #review-20260910-012 issue P2 resolved status=resolved priority=P2 tags=#review,#error-handling : Checkpoint persistence failure is silently discarded on pause

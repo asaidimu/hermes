@@ -13,4 +13,10 @@ const (
 	EffectUnspecified   = pipeline.EffectUnspecified
 	EffectPure          = pipeline.EffectPure
 	EffectSideEffecting = pipeline.EffectSideEffecting
+	// P1-G7 taxonomy: the explicit spellings of the four classes.
+	// EffectSideEffecting remains the legacy spelling of
+	// EffectReconcilable.
+	EffectReconcilable = pipeline.EffectReconcilable
+	EffectRetrySafe    = pipeline.EffectRetrySafe
+	EffectIrreversible = pipeline.EffectIrreversible
 )

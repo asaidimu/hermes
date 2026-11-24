@@ -24,7 +24,7 @@ import (
 
 var Node = nodekit.NodeDefinition{
 	Kind:        "pipeline-ref",
-	Effect:      nodekit.EffectSideEffecting,
+	Effect:      nodekit.EffectPure, // the step is a no-op; the referenced pipeline runs at stage level
 	Label:       "Pipeline Reference",
 	Description: "Invoke a registered sub-pipeline with fresh state and optional result merging.",
 	Type:        "executable",

@@ -10,7 +10,7 @@ type DatabaseConfig struct {
 
 var Node = nodekit.Define(nodekit.TypedDefinition[DatabaseConfig]{
 	Kind:   "database",
-	Effect: nodekit.EffectSideEffecting,
+	Effect: nodekit.EffectReconcilable,
 	Label:  "Database Service",
 	// Experimental: this resource node publishes no usable handle yet (no
 	// ResourceInit — see the resolved #review-20260910-017 note), and the

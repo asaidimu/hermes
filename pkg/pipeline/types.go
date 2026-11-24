@@ -185,6 +185,14 @@ type RoutingInstruction struct {
 	WaitForEvents []string // multiple events to wait for
 	WaitMode      string   // "any" (default) or "all"
 	Cron          string   // cron expression for auto-resume (e.g. "@every 5m")
+	// TimeoutResumeStage (spec P0-G3): the stage an explicit
+	// pause-with-branches resumes at when the wait TIMED OUT (distinct
+	// from the event-resume stage). Empty: timeout falls back to StageID.
+	TimeoutResumeStage string
+	// CronOutcome (spec P0-G3): which branch a cron auto-resume follows —
+	// "onResume" (default), "onTimeout". Read by bounded nodes that
+	// declare both branch handles.
+	CronOutcome string
 }
 
 func Advance() RoutingInstruction   { return RoutingInstruction{Kind: RouteAdvance} }

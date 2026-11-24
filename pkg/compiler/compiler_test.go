@@ -277,11 +277,16 @@ func TestForEachFansOutToDoAndDone(t *testing.T) {
 // ===========================================================================
 
 func TestContainerCompilesStepChildren(t *testing.T) {
+	// P0-G2 (updated with the effectful-container refusal): containers
+	// fan out concurrent steps, which is safe only when every step is
+	// pure. The pure multi-step fixture below keeps compiling; the
+	// effectful variant is refused at compile time naming the container
+	// and the step (the refusal itself is pinned by the P0-G2 gate).
 	nodes := []compiler.Node{
 		execNode("trigger-1", "trigger", map[string]any{}),
 		containerNode("stage-1", "Batch Stage"),
 		childNode("child-1", "arithmetic", "stage-1", 0, 0),
-		childNode("child-2", "code", "stage-1", 0, 100),
+		childNode("child-2", "transformer", "stage-1", 0, 100),
 	}
 	edges := []compiler.Edge{flowEdge("e1", "trigger-1", "stage-1", "")}
 

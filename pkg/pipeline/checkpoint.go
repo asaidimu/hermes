@@ -47,7 +47,13 @@ type PipelineCheckpoint struct {
 	Timeout            int64        `json:"timeout,omitempty"`  // milliseconds, 0 = no timeout
 	ReceivedEvents     []string     `json:"receivedEvents,omitempty"`
 	Cron               string       `json:"cron,omitempty"`         // cron expression for auto-resume (e.g. "@every 5m")
-	ResumeReason       string       `json:"resumeReason,omitempty"` // "event" or "timeout"
+	ResumeReason       string       `json:"resumeReason,omitempty"` // "event", "timeout" or "cron"
+	// TimeoutResumeStage (spec P0-G3): where a timed-out pause resumes —
+	// the onTimeout branch, distinct from the event branch (ResumeAt).
+	TimeoutResumeStage string `json:"timeoutResumeStage,omitempty"`
+	// CronOutcome (spec P0-G3): the branch a cron auto-resume follows
+	// ("onResume" default, or "onTimeout").
+	CronOutcome string `json:"cronOutcome,omitempty"`
 }
 
 // WriteCheckpoint saves a checkpoint into the state map under PipelineDataKey.

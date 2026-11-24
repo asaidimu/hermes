@@ -214,8 +214,12 @@ func (rp *Replayer) walkDef(ctx context.Context, def *pipeline.PipelineDefinitio
 			// without an explicit resume stage) or an explicit resume
 			// stage that matches this stage's own pause checkpoint.
 			// Both mean execution WAITED here instead of jumping.
-			if ckptResume, isCkpt := checkpoints[stage.ID]; isCkpt &&
-				(handle == pipeline.PauseRouteHandle || handle == ckptResume) {
+			if ckpt, isCkpt := checkpoints[stage.ID]; isCkpt &&
+				(handle == pipeline.PauseRouteHandle || handle == ckpt.ResumeAt.Stage) {
+				// P0-G3: the branch the pause resumed on is chosen by its
+				// reason — timeout takes the onTimeout branch, cron follows
+				// the configured outcome, an event takes onResume.
+				ckptResume := effectiveResumeStage(ckpt, idx.firstResumeAfter(idx.ckptSeq[stage.ID]))
 				if !idx.resumedAfter(stage.ID) {
 					// The latest pause has not been resumed yet — the
 					// log ends inside the wait. Forward execution
@@ -265,7 +269,8 @@ func (rp *Replayer) walkDef(ctx context.Context, def *pipeline.PipelineDefinitio
 			// #review-20260910-022). A pause checkpoint records where execution
 			// should continue (ResumeAt) — resolve the marker through it.
 			if handle == pipeline.PauseRouteHandle {
-				if resumeAt, ok := checkpoints[stage.ID]; ok {
+				if ckpt, ok := checkpoints[stage.ID]; ok {
+					resumeAt := effectiveResumeStage(ckpt, idx.firstResumeAfter(idx.ckptSeq[stage.ID]))
 					if targetIdx, found := stageIdx[resumeAt]; found {
 						if targetIdx == currentIdx {
 							// Degenerate pause on the last stage: the

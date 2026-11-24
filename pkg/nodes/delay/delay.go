@@ -16,7 +16,7 @@ type DelayConfig struct {
 
 var Node = nodekit.Define(nodekit.TypedDefinition[DelayConfig]{
 	Kind:        "delay",
-	Effect:      nodekit.EffectSideEffecting,
+	Effect:      nodekit.EffectRetrySafe, // wall-clock wait: non-deterministic, re-performable
 	Label:       "Delay",
 	Description: "Wait for a given number of milliseconds, or until a cron schedule fires.",
 	Type:        "executable",

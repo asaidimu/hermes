@@ -5,6 +5,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"github.com/asaidimu/hermes/pkg/watch"
 
 	"github.com/asaidimu/hermes/pkg/actionlog"
@@ -90,6 +91,21 @@ func (rt *WorkflowRuntime) Resume(runID string, payload map[string]any) RunResul
 		}
 	} else {
 		defer release()
+	}
+
+	// P0-G3: the resume reason (event / timeout / cron) selects the
+	// branch. The watch timeout folds __resume_reason__ into the payload;
+	// the cron arm sets it on the checkpoint. With it, a
+	// pause-with-branches resumes at its onTimeout branch on timeout, at
+	// the cron-configured branch on cron, and at onResume otherwise.
+	if reason, ok := payload["__resume_reason__"].(string); ok && reason != "" && ckpt.ResumeReason == "" {
+		ckpt.ResumeReason = reason
+	}
+	switch {
+	case ckpt.ResumeReason == "timeout" && ckpt.TimeoutResumeStage != "":
+		ckpt.ResumeAt.Stage = ckpt.TimeoutResumeStage
+	case ckpt.ResumeReason == "cron" && ckpt.CronOutcome == "onTimeout" && ckpt.TimeoutResumeStage != "":
+		ckpt.ResumeAt.Stage = ckpt.TimeoutResumeStage
 	}
 
 	// Fold the resume event payload directly into state so each pause's
@@ -188,8 +204,12 @@ func (rt *WorkflowRuntime) Resume(runID string, payload map[string]any) RunResul
 	}
 
 	// Record the resume in the action log so the Replayer knows this run
-	// is no longer paused.
+	// is no longer paused. P0-G3: the reason rides in the payload so
+	// replay resolves the same branch the runtime took.
 	if rt.actionLog != nil {
+		resumePayload, _ := json.Marshal(map[string]any{
+			"reason": ckpt.ResumeReason,
+		})
 		rt.actionLog.Append(context.Background(), actionlog.Entry{
 			RunID:      runID,
 			RerunIndex: rerunIndex,
@@ -197,6 +217,7 @@ func (rt *WorkflowRuntime) Resume(runID string, payload map[string]any) RunResul
 			Kind:       actionlog.KindResumed,
 			Type:       "pipeline:resumed",
 			StageID:    ckpt.ResumeAt.Stage,
+			Payload:    resumePayload,
 		})
 	}
 

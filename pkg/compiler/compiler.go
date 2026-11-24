@@ -403,6 +403,25 @@ func compileStageNode(stageNode Node, order int, childrenOf map[string][]Node, b
 		}
 	}
 
+	// P0-G2: a container may fan out concurrent steps only when every step
+	// is pure. An effectful step racing a failing sibling can be performed
+	// and then repeated on a stage retry — the effect-safety bracket
+	// (Phase 1) makes single-step stages safe; multi-step containers with
+	// effects are refused at compile time, naming the container and step.
+	if len(steps) > 1 {
+		for _, child := range stepChildren {
+			def, hasDef := nodekit.Get(child.Kind)
+			if !hasDef || def.Run == nil {
+				continue
+			}
+			if def.Effect.IsEffectful() {
+				return pipeline.Stage{}, fmt.Errorf(
+					"Stage %q (%s) mixes concurrent steps with the effectful step %q (kind %q, effect %s): effectful steps compile only into single-step stages. Split the container, or keep only pure steps inside it.",
+					stageLabel, stageID, child.ID, child.Kind, def.Effect)
+			}
+		}
+	}
+
 	if routingChild == nil {
 		return pipeline.Stage{
 			ID:    stageID,
@@ -591,7 +610,7 @@ func compileStages(
 					branchStages[e.Target] = bs
 				}
 			}
-			stages = append(stages, nodekit.BuildForkStage(id, def, order, branchStages, joinID))
+			stages = append(stages, nodekit.BuildForkStage(id, def, node.Config, order, branchStages, joinID))
 			continue
 		}
 

@@ -97,22 +97,22 @@ func TestEffectClassification(t *testing.T) {
 		"try-catch":   nodekit.EffectPure, // aggregates/routes on sub-pipeline errors; no I/O of its own
 		"while":       nodekit.EffectPure, // control-flow only
 
-		// Has real-world consequences, or is otherwise non-deterministic:
-		// outcome must be durably recorded, never silently re-executed.
-		"code":     nodekit.EffectSideEffecting, // arbitrary user code; cannot be safely assumed pure
-		"database": nodekit.EffectSideEffecting, // writes to external storage
-		"delay":    nodekit.EffectSideEffecting, // wall-clock time is a source of replay divergence
-		"http":     nodekit.EffectSideEffecting, // real network call
-		"query":    nodekit.EffectSideEffecting, // reads external state that can change between replays
-		"trigger":  nodekit.EffectSideEffecting, // represents an external event having occurred
-		"pause":    nodekit.EffectSideEffecting, // registers stateful watch descriptors; not safely re-runnable
-		// Conservative default: pipeline-ref's true classification depends
-		// on the referenced pipeline's own steps, which can't be known
-		// statically at this node's registration time. Composite
-		// classification (inherit from the referenced definition) is not
-		// implemented — see EXECUTION_ENGINE_REDESIGN_V2.md §2's table note.
-		// SideEffecting is the safe direction to be wrong in.
-		"pipeline-ref": nodekit.EffectSideEffecting,
+		// P1-G7 four-class taxonomy. RetrySafe: non-deterministic but
+		// re-performable under the same idempotency key — re-running
+		// cannot duplicate an external effect. Reconcilable: an external
+		// call whose unknown outcomes park for a status query.
+		"code":     nodekit.EffectRetrySafe, // sandbox masks IO bindings; Date/Math.random keep it non-deterministic
+		"database": nodekit.EffectReconcilable, // writes to external storage
+		"delay":    nodekit.EffectRetrySafe, // wall-clock wait; re-running the wait is safe
+		"http":     nodekit.EffectReconcilable, // real network call
+		"query":    nodekit.EffectReconcilable, // reads external state that can change between replays
+		"trigger":  nodekit.EffectPure, // deterministic config-seeded state
+		"pause":    nodekit.EffectRetrySafe, // watch registration is re-performable
+		// The pipeline-ref STEP is a no-op (the referenced pipeline runs
+		// at stage level with its own steps' classifications); the node
+		// itself is pure. Composite inheritance happens where it matters:
+		// in the referenced definition's own steps.
+		"pipeline-ref": nodekit.EffectPure,
 	}
 
 	registry := nodekit.Registry()

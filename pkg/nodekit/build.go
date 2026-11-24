@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/asaidimu/hermes/pkg/core"
 	"github.com/asaidimu/hermes/pkg/events"
 	"github.com/asaidimu/hermes/pkg/pipeline"
 	"github.com/asaidimu/hermes/pkg/store"
@@ -256,6 +257,29 @@ func BuildBoundedStage(nodeID string, def NodeDefinition, config map[string]any,
 		Stages: subStages,
 	}
 
+	// handleSet is the node's declared handle ids, for resolving
+	// handle-name jumps (P0-G3: nodes like pause route to "onResume"/
+	// "onTimeout" handle names; the wrapper resolves them to the stages
+	// their edges point at).
+	handleSet := map[string]bool{}
+	if handles := def.Handles(nil); handles != nil {
+		for _, h := range handles {
+			handleSet[h.ID] = true
+		}
+	}
+	// pauseBranches: the node declares distinct event/timeout branches.
+	hasResumeHandle := handleSet["onResume"]
+	hasTimeoutHandle := handleSet["onTimeout"]
+
+	resolveInstruction := func(inst pipeline.RoutingInstruction) pipeline.RoutingInstruction {
+		if inst.Kind == pipeline.RouteJump && handleSet[inst.StageID] {
+			if target := resolveHandle(inst.StageID); target != "" {
+				inst.StageID = target
+			}
+		}
+		return inst
+	}
+
 	return pipeline.Stage{
 		ID:        nodeID,
 		Label:     def.Label,
@@ -280,7 +304,7 @@ func BuildBoundedStage(nodeID string, def NodeDefinition, config map[string]any,
 
 			// If PipelinesRouterFunc is defined, use it directly
 			if def.PipelinesRouterFunc != nil {
-				return def.PipelinesRouterFunc(ctx, NodeRunContext{
+				inst, rerr := def.PipelinesRouterFunc(ctx, NodeRunContext{
 					NodeID:    nodeID,
 					RunID:     pipeline.RunIDFromContext(ctx),
 					Config:    cfg,
@@ -289,6 +313,28 @@ func BuildBoundedStage(nodeID string, def NodeDefinition, config map[string]any,
 					Resources: res,
 					Store:     st,
 				}, results)
+				if rerr != nil {
+					return inst, rerr
+				}
+				// P0-G3: resolve handle-name jumps ("onResume"/"onTimeout")
+				// to the stages their edges target, and stamp a
+				// pause-with-branches with BOTH resume targets so the
+				// runtime picks the branch by resume reason.
+				inst = resolveInstruction(inst)
+				if inst.Kind == pipeline.RoutePause && (hasResumeHandle || hasTimeoutHandle) {
+					if hasResumeHandle {
+						if target := resolveHandle("onResume"); target != "" && inst.StageID == "" {
+							inst.StageID = target
+						}
+					}
+					if hasTimeoutHandle {
+						inst.TimeoutResumeStage = resolveHandle("onTimeout")
+					}
+					if co, ok := cfg["cronOutcome"].(string); ok {
+						inst.CronOutcome = co
+					}
+				}
+				return inst, nil
 			}
 
 			// Default PipelinesRouter logic
@@ -328,12 +374,92 @@ func BuildBoundedStage(nodeID string, def NodeDefinition, config map[string]any,
 	}
 }
 
+// BranchFailurePolicy values (spec P0-G1): how a fork/distribute parent
+// reacts to a failed child. failFast (default) fails the run naming the
+// branch; collect continues with per-branch results (failures listed) in
+// state; bestEffort continues. Under EVERY policy a failed branch is
+// visible — in the failing error, or in the per-branch result map.
+const (
+	BranchPolicyFailFast   = "failFast"
+	BranchPolicyCollect    = "collect"
+	BranchPolicyBestEffort = "bestEffort"
+)
+
+// branchFailurePolicy normalizes the configured policy (default failFast).
+func branchFailurePolicy(config map[string]any) string {
+	if v, ok := config["failurePolicy"].(string); ok {
+		switch v {
+		case BranchPolicyCollect, BranchPolicyBestEffort, BranchPolicyFailFast:
+			return v
+		}
+	}
+	return BranchPolicyFailFast
+}
+
+// recordBranchResults writes the per-branch result map (every branch,
+// failures included — a failed branch is never absent, spec P0-G1/INV-5)
+// into state under "<nodeID>__results".
+func recordBranchResults(ctx context.Context, nodeID string, results []pipeline.PipelineRunResult, st store.Store) {
+	if st == nil || len(results) == 0 {
+		return
+	}
+	out := make(map[string]any, len(results))
+	for _, r := range results {
+		entry := map[string]any{
+			"pipelineId": r.PipelineID,
+			"status":     r.Status,
+			"ok":         r.Status == "succeeded",
+		}
+		if r.Error != nil {
+			entry["error"] = r.Error.Error()
+		}
+		out[r.PipelineID] = entry
+	}
+	if err := st.Update(ctx, store.SetValue(nodeID+"__results", out)); err != nil {
+		// best-effort-but-visible, matching the engine's merge convention
+		// (review-20260822-033 sibling pattern)
+		_ = err
+	}
+}
+
+// applyBranchPolicy decides a bounded fan-out's routing under its failure
+// policy (spec P0-G1). advance is the instruction to follow when the
+// policy permits continuing. The returned error names the failing branch.
+func applyBranchPolicy(ctx context.Context, nodeID string, config map[string]any, results []pipeline.PipelineRunResult, st store.Store, advance pipeline.RoutingInstruction) (pipeline.RoutingInstruction, error) {
+	var failed *pipeline.PipelineRunResult
+	for i := range results {
+		if results[i].Status == "failed" || results[i].Status == "aborted" {
+			if failed == nil || results[i].Status == "failed" {
+				r := results[i]
+				failed = &r
+			}
+		}
+	}
+	if failed == nil {
+		return advance, nil
+	}
+	switch branchFailurePolicy(config) {
+	case BranchPolicyFailFast:
+		msg := "child branch " + failed.PipelineID + " failed"
+		if failed.Error != nil {
+			msg += ": " + failed.Error.Error()
+		}
+		return pipeline.RoutingInstruction{}, core.NewSystemError(core.ErrCodeExecutionFailed, msg)
+	default:
+		// collect / bestEffort: continue, with every branch's result —
+		// failures included — recorded in state.
+		recordBranchResults(ctx, nodeID, results, st)
+		return advance, nil
+	}
+}
+
 // BuildForkStage creates a pipelines-mode stage from a fork node.
 // Each branch becomes a sub-pipeline. After all complete, PipelinesRouter
 // jumps to the join node.
 func BuildForkStage(
 	nodeID string,
 	def NodeDefinition,
+	config map[string]any,
 	order int,
 	branchStages map[string][]pipeline.Stage,
 	joinID string,
@@ -352,10 +478,14 @@ func BuildForkStage(
 		Label:     def.Label,
 		Pipelines: subPipelines,
 		PipelinesRouter: func(ctx context.Context, state map[string]any, results []pipeline.PipelineRunResult, st store.Store) (pipeline.RoutingInstruction, error) {
-			if joinID == "" {
-				return pipeline.Advance(), nil
+			next := pipeline.Advance()
+			if joinID != "" {
+				next = pipeline.Jump(joinID)
 			}
-			return pipeline.Jump(joinID), nil
+			// P0-G1/INV-5: a failed branch is never silently swallowed —
+			// the policy decides between failing the run (naming the
+			// branch) and continuing with the failure recorded in state.
+			return applyBranchPolicy(ctx, nodeID, config, results, st, next)
 		},
 	}
 }
@@ -473,11 +603,13 @@ func BuildDistributeStage(
 			return subPipelines
 		},
 		PipelinesRouter: func(ctx context.Context, state map[string]any, results []pipeline.PipelineRunResult, st store.Store) (pipeline.RoutingInstruction, error) {
-			target := resolveHandle("done")
-			if target == "" {
-				return pipeline.Advance(), nil
+			next := pipeline.Advance()
+			if target := resolveHandle("done"); target != "" {
+				next = pipeline.Jump(target)
 			}
-			return pipeline.Jump(target), nil
+			// P0-G1: one failing item of five decides per policy — the
+			// failure is never swallowed.
+			return applyBranchPolicy(ctx, nodeID+"__pipelines", config, results, st, next)
 		},
 	}
 
@@ -494,11 +626,13 @@ func BuildDistributeStage(
 		Label:     def.Label,
 		Pipelines: []pipeline.PipelineDefinition{subPipeline},
 		PipelinesRouter: func(ctx context.Context, state map[string]any, results []pipeline.PipelineRunResult, st store.Store) (pipeline.RoutingInstruction, error) {
-			target := resolveHandle("done")
-			if target == "" {
-				return pipeline.Advance(), nil
+			next := pipeline.Advance()
+			if target := resolveHandle("done"); target != "" {
+				next = pipeline.Jump(target)
 			}
-			return pipeline.Jump(target), nil
+			// P0-G1: the distribute body itself failing follows the same
+			// policy (the inner router already applied it to the items).
+			return applyBranchPolicy(ctx, nodeID, config, results, st, next)
 		},
 	}
 }

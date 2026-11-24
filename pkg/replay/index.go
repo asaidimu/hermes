@@ -82,17 +82,25 @@ func (rp *Replayer) allEntries(ctx context.Context, runID string) ([]actionlog.E
 // resumedAfterCheckpoint, stageForked) re-scanned the whole slice for
 // every stage — O(stages x entries) per replay.
 type logIndex struct {
-	byStep      map[string][]actionlog.Entry // stepID -> recorded outcomes, seq order (S.1)
-	routes      map[string]string            // stageID -> latest routed handle
-	checkpoints map[string]string            // stageID -> checkpoint ResumeAt stage
-	forked      map[string]bool              // stageID -> subpipeline forked here
-	ckptSeq     map[string]uint64            // stageID -> latest checkpoint seq
-	maxResumed  uint64                       // highest KindResumed seq in the slice
+	byStep      map[string][]actionlog.Entry           // stepID -> recorded outcomes, seq order (S.1)
+	routes      map[string]string                      // stageID -> latest routed handle
+	checkpoints map[string]pipeline.PipelineCheckpoint // stageID -> latest checkpoint (P0-G3 full form)
+	forked      map[string]bool                        // stageID -> subpipeline forked here
+	ckptSeq     map[string]uint64                      // stageID -> latest checkpoint seq
+	maxResumed  uint64                                 // highest KindResumed seq in the slice
+	resumes     []resumeInfo                           // KindResumed entries, seq order
 	// stageSeq (P1-G4): latest seq of each stage's lifecycle facts, so the
 	// walk can tell a FAILED stage (no completion after the failure) from
 	// one that settled — a failed stage is where forward execution must
 	// re-enter instead of advancing.
 	stageSeq map[string]stageLifecycle
+}
+
+// resumeInfo carries one resume fact's seq and reason (P0-G3: the reason
+// selects the branch a recorded pause resumed on).
+type resumeInfo struct {
+	seq    uint64
+	reason string
 }
 
 // stageLifecycle tracks the latest seqs of a stage's terminal facts.
@@ -109,7 +117,7 @@ func buildLogIndex(entries []actionlog.Entry) *logIndex {
 	idx := &logIndex{
 		byStep:      make(map[string][]actionlog.Entry),
 		routes:      make(map[string]string),
-		checkpoints: make(map[string]string),
+		checkpoints: make(map[string]pipeline.PipelineCheckpoint),
 		forked:      make(map[string]bool),
 		ckptSeq:     make(map[string]uint64),
 		stageSeq:    make(map[string]stageLifecycle),
@@ -159,7 +167,7 @@ func buildLogIndex(entries []actionlog.Entry) *logIndex {
 			if len(e.Output) > 0 {
 				var ckpt pipeline.PipelineCheckpoint
 				if err := json.Unmarshal(e.Output, &ckpt); err == nil && ckpt.ResumeAt.Stage != "" {
-					idx.checkpoints[e.StageID] = ckpt.ResumeAt.Stage
+					idx.checkpoints[e.StageID] = ckpt
 				}
 			}
 		case actionlog.KindSubpipelineForked:
@@ -170,9 +178,44 @@ func buildLogIndex(entries []actionlog.Entry) *logIndex {
 			if e.Seq > idx.maxResumed {
 				idx.maxResumed = e.Seq
 			}
+			reason := ""
+			if len(e.Payload) > 0 {
+				var payload map[string]any
+				if json.Unmarshal(e.Payload, &payload) == nil {
+					if r, ok := payload["reason"].(string); ok {
+						reason = r
+					}
+				}
+			}
+			idx.resumes = append(idx.resumes, resumeInfo{seq: e.Seq, reason: reason})
 		}
 	}
 	return idx
+}
+
+// effectiveResumeStage picks the branch a checkpoint's resume actually
+// took (P0-G3): timeout resumes the onTimeout branch; cron resumes per
+// the configured outcome; everything else the event branch.
+func effectiveResumeStage(ckpt pipeline.PipelineCheckpoint, reason string) string {
+	if ckpt.TimeoutResumeStage != "" {
+		if reason == "timeout" {
+			return ckpt.TimeoutResumeStage
+		}
+		if reason == "cron" && ckpt.CronOutcome == "onTimeout" {
+			return ckpt.TimeoutResumeStage
+		}
+	}
+	return ckpt.ResumeAt.Stage
+}
+
+// firstResumeAfter returns the reason of the first resume fact past seq.
+func (idx *logIndex) firstResumeAfter(seq uint64) string {
+	for _, r := range idx.resumes {
+		if r.seq > seq {
+			return r.reason
+		}
+	}
+	return ""
 }
 
 // stageFailedTerminally reports whether a stage's failure was its last

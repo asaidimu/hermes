@@ -16,6 +16,9 @@ type PauseConfig struct {
 	WaitForEvents []string `config:"waitForEvents"`
 	Mode          string   `config:"mode" anansi:"default=any"`
 	Timeout       float64  `config:"timeout" anansi:"default=0"`
+	// CronOutcome (spec P0-G3): which branch a cron auto-resume follows —
+	// "onResume" (default) or "onTimeout".
+	CronOutcome string `config:"cronOutcome"`
 }
 
 // @note #review-20260827-003 todo P2 resolved status=resolved priority=P2 tags=#review,#refactoring,#typesafety : Migrate pause node from untyped NodeDefinition to TypedDefinition[PauseConfig]
@@ -30,7 +33,7 @@ type PauseConfig struct {
 // / .Timeout directly instead of unchecked map type assertions.
 var Node = nodekit.Define(nodekit.TypedDefinition[PauseConfig]{
 	Kind:        "pause",
-	Effect:      nodekit.EffectSideEffecting,
+	Effect:      nodekit.EffectRetrySafe, // watch registration is re-performable
 	Label:       "Pause",
 	Description: "Pause pipeline execution until specific event(s) arrive.",
 	Type:        "executable",

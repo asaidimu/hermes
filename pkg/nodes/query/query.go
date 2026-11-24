@@ -18,7 +18,7 @@ type QueryConfig struct {
 
 var Node = nodekit.Define(nodekit.TypedDefinition[QueryConfig]{
 	Kind:   "query",
-	Effect: nodekit.EffectSideEffecting,
+	Effect: nodekit.EffectReconcilable,
 	Label:  "Database Query",
 	// Experimental: the node has no resource-backed implementation yet —
 	// the compiler REJECTS workflows that use it (see the resolved
