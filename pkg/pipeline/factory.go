@@ -50,6 +50,16 @@ type FactoryOptions struct {
 	// drift. Empty = not stamped (hashless entries; every consumer treats
 	// that as "check skipped").
 	WorkflowHash string
+	// LogPolicy (spec P1-G1): "fail-closed" or "warn" (default). Fail-closed
+	// aborts a step whose intent append fails BEFORE the effect (INV-6) and
+	// parks a run whose outcome append fails.
+	LogPolicy string
+	// Classifier (spec P1-G5) classifies step errors for retry policy;
+	// nil: the default ClassifyError table.
+	Classifier Classifier
+	// CrashHook (spec P1-G6) is invoked at the six crash points; test
+	// infrastructure only, nil in production.
+	CrashHook func(point string)
 }
 
 // RebuildFunc performs event-sourced recovery: it receives the run's root
@@ -104,6 +114,14 @@ func (f *PipelineFactory) Prepare(runID string, st store.Store, bus ...*events.M
 	}
 
 	rc := NewRunContext(runID, f.definition, st, b, f.options.Logger)
+	f.wireRunContext(rc)
+	return rc
+}
+
+// wireRunContext stamps the shared options onto a freshly built run
+// context, including the effect-safety controls (whose Visit closure binds
+// to THIS context's visit counter).
+func (f *PipelineFactory) wireRunContext(rc *RunContextImpl) {
 	rc.wfHash = f.options.WorkflowHash
 	rc.actionLog = f.options.ActionLog
 	rc.rerunIndex = f.options.RerunIndex
@@ -112,7 +130,12 @@ func (f *PipelineFactory) Prepare(runID string, st store.Store, bus ...*events.M
 	}
 	rc.runEnv = f.options.RunEnv
 	rc.secretLookup = f.options.SecretLookup
-	return rc
+	rc.controls = &StepControls{
+		LogPolicy:  f.options.LogPolicy,
+		Classifier: f.options.Classifier,
+		CrashHook:  f.options.CrashHook,
+		Visit:      func(pipelineID, stageID string) int { return rc.visitCount(pipelineID, stageID) },
+	}
 }
 
 // PrepareWithEntry builds a RunContext starting execution at a specific entry address.
@@ -132,14 +155,7 @@ func (f *PipelineFactory) PrepareWithEntry(runID string, st store.Store, bus *ev
 	}
 
 	rc := NewRunContext(runID, f.definition, st, bus, f.options.Logger, entry)
-	rc.wfHash = f.options.WorkflowHash
-	rc.actionLog = f.options.ActionLog
-	rc.rerunIndex = f.options.RerunIndex
-	if f.options.ResourceResolver != nil {
-		rc.SetResourceResolver(f.options.ResourceResolver)
-	}
-	rc.runEnv = f.options.RunEnv
-	rc.secretLookup = f.options.SecretLookup
+	f.wireRunContext(rc)
 	return rc
 }
 

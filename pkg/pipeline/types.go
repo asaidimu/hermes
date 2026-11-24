@@ -2,8 +2,10 @@ package pipeline
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
+	"github.com/asaidimu/hermes/pkg/actionlog"
 	"github.com/asaidimu/hermes/pkg/events"
 	"github.com/asaidimu/hermes/pkg/store"
 
@@ -25,6 +27,13 @@ type PipelineContext struct {
 	resourceResolver func(key string) (any, bool)
 	runEnv           map[string]any
 	secretLookup     func(key string) (any, bool)
+	// idempotencyKey (spec P1-G3) is set for effectful steps before the
+	// action runs: the deterministic, visit-aware key under which the
+	// effect is bracketed in the log and deduplicated at providers.
+	idempotencyKey string
+	// actionLog exposes the run's log read-only (by contract) to step
+	// actions that need to observe their own bracket (spy nodes, gates).
+	actionLog actionlog.Store
 }
 
 func (c *PipelineContext) RunID() string              { return c.runID }
@@ -33,6 +42,16 @@ func (c *PipelineContext) StageID() string            { return c.stageID }
 func (c *PipelineContext) StepID() string             { return c.stepID }
 func (c *PipelineContext) Path() events.EventPath     { return c.path }
 func (c *PipelineContext) Logger() *zap.SugaredLogger { return c.logger }
+
+// IdempotencyKey returns the deterministic key assigned to this effectful
+// step visit (spec P1-G3): f(run, pipeline, stage, step, visit). Empty for
+// pure steps and replay contexts.
+func (c *PipelineContext) IdempotencyKey() string { return c.idempotencyKey }
+
+// ActionLog returns the run's action log — a read-only view by contract:
+// step actions may inspect entries (their own bracket, prior outcomes) but
+// must not append. Nil when logging is disabled.
+func (c *PipelineContext) ActionLog() actionlog.Store { return c.actionLog }
 
 func (c *PipelineContext) ResolveResource(key string) (any, bool) {
 	if c.resourceResolver != nil {
@@ -69,6 +88,18 @@ func WithResourceResolver(resolver func(key string) (any, bool)) func(*PipelineC
 	return func(c *PipelineContext) {
 		c.resourceResolver = resolver
 	}
+}
+
+// WithIdempotencyKey attaches the effectful step's deterministic key
+// (spec P1-G3) so node code reads it through PipelineContext.IdempotencyKey.
+func WithIdempotencyKey(key string) func(*PipelineContext) {
+	return func(c *PipelineContext) { c.idempotencyKey = key }
+}
+
+// WithActionLog exposes the run's log to the step action (read-only by
+// contract; see PipelineContext.ActionLog).
+func WithActionLog(log actionlog.Store) func(*PipelineContext) {
+	return func(c *PipelineContext) { c.actionLog = log }
 }
 
 func NewPipelineContext(runID, pipelineID, stageID, stepID string, path events.EventPath, logger *zap.SugaredLogger, opts ...func(*PipelineContext)) *PipelineContext {
@@ -108,6 +139,10 @@ type Step struct {
 	Timeout time.Duration
 	Retries int
 	Action  StepAction
+	// NodeKind names the registered node kind this step was built from
+	// (empty for hand-built steps). The recovery manager uses it to find
+	// the node's reconciler for an open intent (spec P1-G8).
+	NodeKind string
 	// Effect classifies this step for event-sourced replay purposes.
 	// EffectSideEffecting steps have their outcomes recorded in the action
 	// log; EffectPure steps are re-executed on replay. Set by
@@ -253,8 +288,8 @@ type PipelineRunResult struct {
 //
 // This classification exists to support event-sourced recovery: a run can be
 // reconstructed by replaying its pipeline definition, re-executing every
-// EffectPure step fresh, while EffectSideEffecting steps have their prior
-// outcome injected from a durable record instead of being re-run. See
+// EffectPure step fresh, while effectful steps have their prior outcome
+// injected from a durable record instead of being re-run. See
 // EXECUTION_ENGINE_REDESIGN_V2.md §2 for the full design this supports.
 //
 // The zero value, EffectUnspecified, is deliberately invalid — nodekit
@@ -269,6 +304,24 @@ type PipelineRunResult struct {
 // 20261003 refactor (plan D.4): the canonical enum lives here — pipeline
 // reads Step.Effect and nodekit authors it — and the pkg/effect
 // import-cycle workaround is deleted.
+//
+// Effect-safety taxonomy (spec P1-G7): the four classes are Pure,
+// RetrySafe, Reconcilable and Irreversible. Every effectful step writes a
+// durable step_intent before acting and a step_outcome once its outcome is
+// definitively known; the classes differ in what happens when the outcome
+// is UNKNOWN (crash between intent and outcome, or an ambiguous error):
+//
+//   - EffectRetrySafe: non-deterministic but re-performable (time, random
+//     values, best-effort notifications). Unknown outcome is retried under
+//     the same idempotency key.
+//   - EffectReconcilable: the provider offers a status query; an unknown
+//     outcome parks the run as needs-reconciliation until the reconciler
+//     answers (INV-3).
+//   - EffectIrreversible: never re-sent once an intent exists, whatever
+//     the provider offers; an unknown outcome parks for an operator.
+//
+// EffectSideEffecting is the legacy spelling of EffectReconcilable kept for
+// source compatibility with pre-taxonomy node registrations.
 type Effect int
 
 const (
@@ -281,24 +334,42 @@ const (
 	// re-execute on replay/recovery; its outcome is never durably recorded.
 	EffectPure
 
-	// EffectSideEffecting marks a node as having consequences beyond this
-	// pipeline run (a network call, a database write) or non-deterministic
-	// behavior (wall-clock time, randomness) that must not be silently
-	// duplicated or diverged on replay. Its outcome is durably recorded
-	// before the step is considered complete, and a recorded outcome is
-	// injected rather than the node being re-executed during recovery.
-	EffectSideEffecting
+	// EffectReconcilable marks an effect whose provider can be queried for
+	// the status of an accepted request. Unknown outcomes park the run for
+	// reconciliation; a definitive answer resumes or fails it.
+	EffectReconcilable Effect = 2
+
+	// EffectSideEffecting is the legacy (pre-P1-G7) spelling of
+	// EffectReconcilable: effectful, intent-bracketed, reconciled on
+	// unknown outcomes. Kept at the same integer value so hand-built
+	// steps that spell the class as a raw int keep their meaning.
+	EffectSideEffecting = EffectReconcilable
+
+	// EffectRetrySafe marks an effect that is non-deterministic but safe to
+	// repeat under the same idempotency key (or that provably did not land).
+	EffectRetrySafe Effect = 3
+
+	// EffectIrreversible marks an effect that must never be re-sent once its
+	// intent is recorded, regardless of what the provider reports. Unknown
+	// outcomes park the run for an operator.
+	EffectIrreversible Effect = 4
 )
 
 // String returns a human-readable name, used in panic/error messages and in
 // the registry's JSON representation (Effect is exposed to registry
 // consumers, e.g. the visual editor, as this string via its json tag).
+// The legacy spelling "SideEffecting" is returned for EffectReconcilable so
+// pre-taxonomy serialized definitions round-trip unchanged.
 func (e Effect) String() string {
 	switch e {
 	case EffectPure:
 		return "Pure"
 	case EffectSideEffecting:
 		return "SideEffecting"
+	case EffectRetrySafe:
+		return "RetrySafe"
+	case EffectIrreversible:
+		return "Irreversible"
 	default:
 		return "Unspecified"
 	}
@@ -307,13 +378,49 @@ func (e Effect) String() string {
 // Valid reports whether e is a real classification (not the zero value, and
 // not an out-of-range value).
 func (e Effect) Valid() bool {
-	return e == EffectPure || e == EffectSideEffecting
+	return e == EffectPure || e == EffectReconcilable || e == EffectRetrySafe || e == EffectIrreversible
+}
+
+// IsEffectful reports whether steps of this class are effect-bracketed:
+// they write a step_intent before acting and a step_outcome when their
+// outcome is known. Pure and Unspecified steps write neither.
+func (e Effect) IsEffectful() bool {
+	return e.Valid() && e != EffectPure
+}
+
+// ReconcilesOnUnknown reports whether an unknown outcome must park the run
+// for reconciliation instead of being retried (INV-3).
+func (e Effect) ReconcilesOnUnknown() bool {
+	return e == EffectReconcilable || e == EffectIrreversible
 }
 
 // MarshalJSON renders Effect as its string name, so serialized node
-// definitions expose a stable, readable value ("Pure" / "SideEffecting")
-// rather than a bare integer that would be meaningless to consumers and
-// would silently renumber if constants are ever reordered.
+// definitions expose a stable, readable value ("Pure" / "SideEffecting" /
+// "Reconcilable" / "RetrySafe" / "Irreversible") rather than a bare integer
+// that would be meaningless to consumers and would silently renumber if
+// constants are ever reordered.
 func (e Effect) MarshalJSON() ([]byte, error) {
 	return []byte(`"` + e.String() + `"`), nil
+}
+
+// UnmarshalJSON accepts every historical and current class name; the legacy
+// "SideEffecting" maps to EffectReconcilable.
+func (e *Effect) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	switch s {
+	case "Pure":
+		*e = EffectPure
+	case "SideEffecting", "Reconcilable":
+		*e = EffectReconcilable
+	case "RetrySafe":
+		*e = EffectRetrySafe
+	case "Irreversible":
+		*e = EffectIrreversible
+	default:
+		*e = EffectUnspecified
+	}
+	return nil
 }

@@ -40,6 +40,9 @@ const (
 	StatusComplete  RunTimelineStatus = "complete"
 	StatusFailed    RunTimelineStatus = "failed"
 	StatusPaused    RunTimelineStatus = "paused"
+	// StatusNeedsReconciliation (spec P1): an effect outcome is unknown;
+	// the run parks until the reconciler answers.
+	StatusNeedsReconciliation RunTimelineStatus = "needs-reconciliation"
 )
 
 // RunTimelineMeta describes a run for history queries.

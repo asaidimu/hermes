@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/asaidimu/hermes/pkg/actionlog"
 	"github.com/asaidimu/hermes/pkg/compiler"
 	"github.com/asaidimu/hermes/pkg/core"
 	"github.com/asaidimu/hermes/pkg/events"
@@ -102,6 +103,23 @@ func (rt *WorkflowRuntime) dispatch(eventType string, evt events.PipelineEvent) 
 		}
 		if !matched {
 			continue
+		}
+
+		// P1-G9: triggers that declare an idempotency business key claim
+		// it durably before spawning — 50 concurrent deliveries of one
+		// key start exactly one run, and the claim survives a restart.
+		if rt.triggerDedupe != nil && r.trigger.IdempotencyKey != "" {
+			if key, ok := evt.Payload[r.trigger.IdempotencyKey].(string); ok && key != "" {
+				first, err := rt.triggerDedupe.Claim(context.Background(), r.record.workflow.ID, r.triggerID, key, rt.dedupeWindow)
+				if err != nil {
+					rt.logger.Error("trigger: dedupe claim failed; refusing to spawn", "workflowId", r.record.workflow.ID, "key", key, "error", err)
+					continue
+				}
+				if !first {
+					rt.logger.Info("trigger: duplicate delivery for idempotency key; no run started", "workflowId", r.record.workflow.ID, "triggerId", r.triggerID, "key", key)
+					continue
+				}
+			}
 		}
 
 		ok, release := r.record.gate.tryAcquire()
@@ -243,6 +261,24 @@ func (rt *WorkflowRuntime) spawnRun(record *workflowRecord, triggerID string, ev
 		} else {
 			rt.callOnPause(record, result)
 		}
+		return
+	}
+	if result.Status == pipeline.StatusNeedsReconciliation {
+		// Park the run: not failed, not retried — an effect outcome is
+		// unknown and reconciliation owns the next step (P1-G1/P1-G8).
+		pr := &parkedRecon{
+			runID:      runID,
+			workflowID: record.workflow.ID,
+			triggerID:  triggerID,
+			pipelineID: result.PipelineID,
+			store:      rt.stores[runID],
+		}
+		if reader, ok := rt.actionLog.(actionlog.IntentReader); ok {
+			if intents, err := reader.OpenIntents(context.Background(), runID); err == nil {
+				pr.intents = intents
+			}
+		}
+		rt.parkNeedsReconciliation(pr)
 		return
 	}
 	rt.callOnComplete(record, result)
@@ -452,6 +488,9 @@ func (rt *WorkflowRuntime) executePipeline(record *workflowRecord, triggerID str
 		RunEnv:       rt.env,
 		SecretLookup: rt.secretLookup(),
 		WorkflowHash: wfHash,
+		LogPolicy:    rt.logPolicy,
+		Classifier:   rt.classifier,
+		CrashHook:    rt.crashHook,
 	})
 	runCtx := factory.Prepare(runID, st, bus)
 
@@ -582,6 +621,11 @@ func (rt *WorkflowRuntime) executePipeline(record *workflowRecord, triggerID str
 		result.Status = "failed"
 		if res.Status == "aborted" {
 			result.Status = "aborted"
+		}
+		if res.Status == pipeline.StatusNeedsReconciliation {
+			// The run is parked, not failed (P1-G1/P1-G5): spawnRun's
+			// bookkeeping handles the parking.
+			result.Status = pipeline.StatusNeedsReconciliation
 		}
 		result.Error = runErr
 	} else {

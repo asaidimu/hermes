@@ -12,6 +12,11 @@ type WorkflowTrigger struct {
 	Event     string
 	Predicate func(event events.PipelineEvent) bool
 	Cron      string // cron expression for recurring triggers (e.g. "@every 5m")
+	// IdempotencyKey (spec P1-G9) names a payload field carrying the
+	// trigger's business key. When set (and the runtime configures a
+	// TriggerDedupe store), one claim per key starts one run; duplicate
+	// deliveries start nothing.
+	IdempotencyKey string
 }
 
 // Service declares a run-scoped (or workflow-scoped) resource dependency that

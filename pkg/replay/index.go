@@ -88,6 +88,18 @@ type logIndex struct {
 	forked      map[string]bool              // stageID -> subpipeline forked here
 	ckptSeq     map[string]uint64            // stageID -> latest checkpoint seq
 	maxResumed  uint64                       // highest KindResumed seq in the slice
+	// stageSeq (P1-G4): latest seq of each stage's lifecycle facts, so the
+	// walk can tell a FAILED stage (no completion after the failure) from
+	// one that settled — a failed stage is where forward execution must
+	// re-enter instead of advancing.
+	stageSeq map[string]stageLifecycle
+}
+
+// stageLifecycle tracks the latest seqs of a stage's terminal facts.
+type stageLifecycle struct {
+	failed    uint64
+	completed uint64
+	routed    uint64
 }
 
 // buildLogIndex makes one pass over the entries, computing every index
@@ -100,21 +112,42 @@ func buildLogIndex(entries []actionlog.Entry) *logIndex {
 		checkpoints: make(map[string]string),
 		forked:      make(map[string]bool),
 		ckptSeq:     make(map[string]uint64),
+		stageSeq:    make(map[string]stageLifecycle),
 	}
 	for _, e := range entries {
 		switch e.Kind {
-		case actionlog.KindStepCompleted, actionlog.KindStepFailed:
-			// S.1: KindStepCompleted/KindStepFailed are the ONLY
-			// completion records (the KindEffect* duplicates were
-			// deleted with this commit). Every recorded outcome for a
-			// step is kept IN SEQ ORDER — retries and loop iterations
-			// append, and the canonical fold replays the sequence.
+		case actionlog.KindStepCompleted, actionlog.KindStepFailed,
+			actionlog.KindStepOutcome, actionlog.KindStepIntent:
+			// S.1: every recorded outcome for a step is kept IN SEQ
+			// ORDER — retries and loop iterations append, and the
+			// canonical fold replays the sequence. P1-G2 adds the
+			// intent/outcome bracket for effectful steps: the outcome
+			// carries the delta (the intent carries none — a no-op in
+			// the fold, but its presence tells the walk an effect was
+			// attempted).
 			if e.StepID != "" {
 				idx.byStep[e.StepID] = append(idx.byStep[e.StepID], e)
+			}
+		case actionlog.KindStageFailed:
+			if e.StageID != "" && e.Seq > idx.stageSeq[e.StageID].failed {
+				l := idx.stageSeq[e.StageID]
+				l.failed = e.Seq
+				idx.stageSeq[e.StageID] = l
+			}
+		case actionlog.KindStageCompleted:
+			if e.StageID != "" && e.Seq > idx.stageSeq[e.StageID].completed {
+				l := idx.stageSeq[e.StageID]
+				l.completed = e.Seq
+				idx.stageSeq[e.StageID] = l
 			}
 		case actionlog.KindRouted:
 			if e.StageID != "" {
 				idx.routes[e.StageID] = e.Handle
+				if e.Seq > idx.stageSeq[e.StageID].routed {
+					l := idx.stageSeq[e.StageID]
+					l.routed = e.Seq
+					idx.stageSeq[e.StageID] = l
+				}
 			}
 		case actionlog.KindCheckpoint:
 			if e.StageID == "" {
@@ -140,6 +173,36 @@ func buildLogIndex(entries []actionlog.Entry) *logIndex {
 		}
 	}
 	return idx
+}
+
+// stageFailedTerminally reports whether a stage's failure was its last
+// lifecycle fact: no completion, routing or checkpoint followed it. Such a
+// stage is where forward execution must re-enter (the run stopped there),
+// rather than advancing to the next stage.
+func (idx *logIndex) stageFailedTerminally(stageID string) bool {
+	l, ok := idx.stageSeq[stageID]
+	if !ok || l.failed == 0 {
+		return false
+	}
+	return l.failed > l.completed && l.failed > l.routed
+}
+
+// lastSeq returns the highest seq among a stage's recorded facts (0 when
+// none) — used to tell whether a child's failure was consumed by a parent
+// routing decision recorded after it.
+func (idx *logIndex) lastSeq(stageID string) uint64 {
+	l := idx.stageSeq[stageID]
+	m := l.failed
+	if l.completed > m {
+		m = l.completed
+	}
+	if l.routed > m {
+		m = l.routed
+	}
+	if c := idx.ckptSeq[stageID]; c > m {
+		m = c
+	}
+	return m
 }
 
 // resumedAfter reports whether a KindResumed entry follows the stage's

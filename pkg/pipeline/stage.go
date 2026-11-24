@@ -53,12 +53,18 @@ func ExecuteStageSteps(
 	secretLookup func(key string) (any, bool),
 	actLog actionlog.Store,
 	rerunIndex int,
+	controls *StepControls,
 ) error {
 	if len(stage.Steps) == 0 {
 		return nil
 	}
 
 	stagePath := path.Append("stage", stage.ID, stage.Label)
+
+	// The stage's completed-visit count, computed ONCE on the run goroutine
+	// (the visit map is not safe for concurrent step goroutines to touch):
+	// every step of this visit derives its idempotency key from it.
+	stageVisit := controls.visit(pipelineID, stage.ID)
 
 	stageCtx := ctx
 	var cancel context.CancelFunc
@@ -114,6 +120,36 @@ func ExecuteStageSteps(
 		}()
 		stepPath := stagePath.Append("step", sID, step.Label)
 
+		effectClass := Effect(step.Effect)
+		effectful := effectClass.IsEffectful()
+
+		// --- Effect-safety prologue (spec P1-G2/P1-G3/P1-G4) ------------------
+		// Resolve this visit's deterministic key and its recorded history
+		// before anything runs: a recorded outcome short-circuits the action
+		// (INV-4), and an open intent from a prior life parks the step
+		// instead of re-sending (INV-3).
+		var key string
+		var priorOutcome *actionlog.Entry
+		var priorIntent *actionlog.Entry
+		if effectful && actLog != nil {
+			key = IdempotencyKey(runID, pipelineID, stage.ID, sID, stageVisit)
+			if reader, ok := actLog.(actionlog.IntentReader); ok {
+				if hist, herr := reader.EntriesByKey(stageCtx, runID, key); herr == nil {
+					for i := range hist {
+						switch hist[i].Kind {
+						case actionlog.KindStepOutcome:
+							priorOutcome = &hist[i]
+						case actionlog.KindStepIntent:
+							priorIntent = &hist[i]
+						}
+					}
+				} else if logger != nil {
+					logger.Warn("step: intent history lookup failed; treating key as unrecorded",
+						"runId", runID, "stepId", sID, "error", herr)
+				}
+			}
+		}
+
 		bus.Emit(stageCtx, "step:start", events.PipelineEvent{
 			RunID:      runID,
 			PipelineID: pipelineID,
@@ -124,7 +160,10 @@ func ExecuteStageSteps(
 			},
 		})
 
-		if actLog != nil {
+		// Pure steps keep the generic start record; effectful steps write the
+		// intent bracket instead (X-G3: the bracket REPLACES the start record,
+		// so an effectful step adds no appends beyond the pre-taxonomy two).
+		if actLog != nil && !effectful {
 			payload, _ := json.Marshal(map[string]any{
 				"stepId":    sID,
 				"stepLabel": step.Label,
@@ -145,6 +184,37 @@ func ExecuteStageSteps(
 		var mutator store.Mutator
 		var stepErr error
 
+		// INV-4: a recorded outcome is never re-executed — on resume, replay
+		// or recovery. The recorded delta becomes the step's mutator; the
+		// action is never invoked. A FAILED outcome (Error set) permits one
+		// new attempt generation under the same key (P1-G8) and falls through
+		// to normal execution.
+		if priorOutcome != nil && priorOutcome.Error == "" {
+			mutator, stepErr = deltaMutator(priorOutcome.Output)
+			if stepErr == nil {
+				duration := time.Since(stepStart).Milliseconds()
+				bus.Emit(stageCtx, "step:success", events.PipelineEvent{
+					RunID:      runID,
+					PipelineID: pipelineID,
+					Path:       stepPath,
+					Duration:   duration,
+					Payload: map[string]any{
+						"stepId":          sID,
+						"stepLabel":       step.Label,
+						"durationMs":      duration,
+						"replayedOutcome": true,
+					},
+				})
+				if mutator != nil {
+					mu.Lock()
+					mutators = append(mutators, mutator)
+					mu.Unlock()
+				}
+				return
+			}
+			// A malformed recorded delta fails the step loudly below.
+		}
+
 		retries := step.Retries
 		if retries < 0 {
 			retries = 0
@@ -154,7 +224,56 @@ func ExecuteStageSteps(
 		// loop — per-attempt work is now only the timeout context
 		// and the snapshot copy.
 		pCtx := NewPipelineContext(runID, pipelineID, stage.ID, sID, stepPath, logger,
-			WithResourceResolver(resolver), WithRunEnv(runEnv), WithSecretLookup(secretLookup))
+			WithResourceResolver(resolver), WithRunEnv(runEnv), WithSecretLookup(secretLookup),
+			WithIdempotencyKey(key), WithActionLog(actLog))
+
+		// P1-G6 CP2 guard: an open intent from a prior life for a
+		// reconcilable/irreversible effect is never re-sent — park (INV-3).
+		// Retry-safe effects fall through and re-execute under the same key.
+		if effectful && priorOutcome == nil && priorIntent != nil && effectClass.ReconcilesOnUnknown() {
+			stepErr = &NeedsReconciliationError{
+				RunID:       runID,
+				PipelineID:  pipelineID,
+				StageID:     stage.ID,
+				StepID:      sID,
+				Key:         key,
+				EffectClass: effectClass,
+				Cause: core.NewSystemError(core.ErrCodeNeedsReconciliation,
+					"open intent for key "+key+" — effect outcome unknown; refusing to re-send"),
+			}
+		} else if effectful && actLog != nil && priorIntent == nil {
+			// --- Intent write (INV-1/INV-6) ------------------------------------
+			controls.crash(CrashBeforeIntent)
+			intentPayload, _ := json.Marshal(map[string]any{
+				"stepId":    sID,
+				"stepLabel": step.Label,
+				"effect":    effectClass.String(),
+				"attempt":   0,
+			})
+			if _, ierr := actLog.Append(stageCtx, actionlog.Entry{
+				RunID:          runID,
+				RerunIndex:     rerunIndex,
+				PipelineID:     pipelineID,
+				Kind:           actionlog.KindStepIntent,
+				Type:           "step:intent",
+				StageID:        stage.ID,
+				StepID:         sID,
+				Payload:        intentPayload,
+				IdempotencyKey: key,
+			}); ierr != nil {
+				if controls.policy() == LogPolicyFailClosed {
+					// The effect does not happen (INV-6): fail the step before
+					// the action is ever invoked.
+					stepErr = core.NewSystemError(core.ErrCodeLogWriteFailed,
+						fmt.Sprintf("step %s: intent log append failed — effect not performed", sID)).WithCause(ierr)
+				} else if logger != nil {
+					logger.Warn("step: intent log append failed (warn policy); proceeding without durable intent",
+						"runId", runID, "stepId", sID, "error", ierr)
+				}
+			}
+			controls.crash(CrashAfterIntent)
+		}
+
 		for attempt := 0; attempt <= retries; attempt++ {
 			if stageCtx.Err() != nil {
 				stepErr = stageCtx.Err()
@@ -170,29 +289,8 @@ func ExecuteStageSteps(
 			// @note #review-20260910-009 issue P2 resolved status=resolved priority=P2 tags=#review,#concurrency,#api : Actions executed while the store read lock was held — Store.Update from an action self-deadlocked
 			// @author hermes-review
 			//
-			// Resolved: the action now runs on a DEEP-COPIED snapshot,
-			// OUTSIDE the store lock. Previously the action ran inside
-			// st.Read's callback, i.e. under MemoryStore's RLock with
-			// the LIVE state map handed to it. Two hazards:
-			//
-			// 1. Arbitrary user code (JS sandbox, HTTP retries) ran while
-			//    the lock was held, serializing all concurrent steps in
-			//    the stage for the action's whole duration and stretching
-			//    the lock hold time.
-			// 2. The live map meant any direct mutation of `state`
-			//    (node bug, JS `state.x = …` — see #review-20260910-011)
-			//    raced concurrent readers of the same map — Go's fatal
-			//    concurrent-map-write panic, unrecoverable by design —
-			//    and mutated store state bypassing the atomic stage
-			//    commit, so recorded deltas diverged from real state.
-			//
-			// The deep copy is taken under the lock (cheap, bounded by
-			// the copy) and the action then runs lock-free on a private
-			// map: concurrent steps no longer serialize behind user
-			// code, direct mutations can no longer touch the store, and
-			// the only write path remains the returned mutator —
-			// committed atomically at stage end, matching the
-			// StepAction contract's "read-only view" wording.
+			// Resolved: the action runs on a DEEP-COPIED snapshot, OUTSIDE the
+			// store lock (full contract retained from the pre-effect-safety body).
 			var stateCopy map[string]any
 			snapshotErr := st.Read(func(state map[string]any) error {
 				stateCopy = store.DeepCopyMap(state)
@@ -209,6 +307,30 @@ func ExecuteStageSteps(
 
 			if stepErr == nil {
 				break
+			}
+
+			// --- Error classification (spec P1-G5) --------------------------------
+			// Only transient errors are retried. Ambiguous outcomes park
+			// reconcilable/irreversible effects; permanent errors fail
+			// immediately. Pure and retry-safe steps keep the legacy
+			// retry-any-error semantics (their re-execution is safe).
+			if effectful {
+				class := controls.classifier()(stepErr, effectClass)
+				if class == core.ClassPermanent {
+					break
+				}
+				if class == core.ClassAmbiguous && effectClass.ReconcilesOnUnknown() {
+					stepErr = &NeedsReconciliationError{
+						RunID:       runID,
+						PipelineID:  pipelineID,
+						StageID:     stage.ID,
+						StepID:      sID,
+						Key:         key,
+						EffectClass: effectClass,
+						Cause:       stepErr,
+					}
+					break
+				}
 			}
 
 			if attempt < retries {
@@ -246,6 +368,33 @@ func ExecuteStageSteps(
 
 		duration := time.Since(stepStart).Milliseconds()
 		if stepErr != nil {
+			// A parked needs-reconciliation step keeps its intent OPEN (the
+			// outcome is unknown); every other effectful failure records a
+			// failed outcome so a later attempt generation may re-run under
+			// the same key (P1-G8) without resurrecting the park.
+			if effectful && actLog != nil && key != "" {
+				if _, nr := AsNeedsReconciliation(stepErr); !nr {
+					payload, _ := json.Marshal(map[string]any{
+						"stepId":     sID,
+						"stepLabel":  step.Label,
+						"durationMs": duration,
+						"error":      core.SystemErrorJSON(stepErr),
+					})
+					actLog.Append(stageCtx, actionlog.Entry{
+						RunID:          runID,
+						RerunIndex:     rerunIndex,
+						PipelineID:     pipelineID,
+						Kind:           actionlog.KindStepOutcome,
+						Type:           "step:outcome",
+						StageID:        stage.ID,
+						StepID:         sID,
+						Payload:        payload,
+						Error:          core.CauseMessage(stepErr),
+						Duration:       duration,
+						IdempotencyKey: key,
+					})
+				}
+			}
 			// Record the failure for every step (observability).
 			if actLog != nil {
 				payload, _ := json.Marshal(map[string]any{
@@ -297,7 +446,70 @@ func ExecuteStageSteps(
 			},
 		})
 
-		// Record the completion for every step (observability): the
+		// Effectful steps: the outcome bracket entry REPLACES the generic
+		// step_completed record (X-G3 append budget). Pure steps keep it.
+		if effectful && actLog != nil {
+			controls.crash(CrashAfterCall)
+			var output json.RawMessage
+			if mutator != nil {
+				delta := computeStateDelta(st, mutator)
+				if delta != nil {
+					output, _ = json.Marshal(delta)
+				}
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"stepId":     sID,
+				"stepLabel":  step.Label,
+				"durationMs": duration,
+			})
+			_, oerr := actLog.Append(stageCtx, actionlog.Entry{
+				RunID:          runID,
+				RerunIndex:     rerunIndex,
+				PipelineID:     pipelineID,
+				Kind:           actionlog.KindStepOutcome,
+				Type:           "step:success",
+				StageID:        stage.ID,
+				StepID:         sID,
+				Payload:        payload,
+				Output:         output,
+				Duration:       duration,
+				IdempotencyKey: key,
+			})
+			controls.crash(CrashAfterOutcome)
+			if oerr != nil {
+				if controls.policy() == LogPolicyFailClosed {
+					// The effect happened but is not durably recorded: park for
+					// reconciliation instead of reporting success (P1-G1). The
+					// mutator is NOT committed — the log is the authority and the
+					// reconciler re-establishes the outcome.
+					errsMu.Lock()
+					stepErrs = append(stepErrs, &NeedsReconciliationError{
+						RunID:       runID,
+						PipelineID:  pipelineID,
+						StageID:     stage.ID,
+						StepID:      sID,
+						Key:         key,
+						EffectClass: effectClass,
+						Cause: core.NewSystemError(core.ErrCodeLogWriteFailed,
+							"outcome log append failed — outcome unknown").WithCause(oerr),
+					})
+					errsMu.Unlock()
+					return
+				}
+				if logger != nil {
+					logger.Warn("step: outcome log append failed (warn policy); proceeding without durable outcome",
+						"runId", runID, "stepId", sID, "error", oerr)
+				}
+			}
+			if mutator != nil {
+				mu.Lock()
+				mutators = append(mutators, mutator)
+				mu.Unlock()
+			}
+			return
+		}
+
+		// Record the completion for every PURE step (observability): the
 		// state delta (what the mutator changes) plus duration.
 		// P4.2 (H2): the delta is only consumed by the action log —
 		// computing it (2× deep copy + full diff) when actLog is nil
@@ -357,6 +569,14 @@ func ExecuteStageSteps(
 		wg.Wait()
 	}
 
+	// A needs-reconciliation park outranks the aggregate: the run's status
+	// depends on the typed error surviving the stage boundary (P1-G1/P1-G5).
+	for _, e := range stepErrs {
+		if nr, ok := AsNeedsReconciliation(e); ok {
+			return nr
+		}
+	}
+
 	// Mirror the TS aggregate stage failure: "N step(s) failed in <label>:<id>: causes"
 	if len(stepErrs) > 0 {
 		msgs := make([]string, 0, len(stepErrs))
@@ -388,7 +608,37 @@ func ExecuteStageSteps(
 		}
 	}
 
+	// P1-G6 CP5: after the mutator commit, before the stage-completed
+	// record and routing. The durable state here is "steps recorded,
+	// stage not yet closed".
+	controls.crash(CrashAfterCommit)
+
 	return nil
+}
+
+// deltaMutator turns a recorded outcome delta (the JSON object an effectful
+// step's step_outcome entry carries in Output) back into the mutator that
+// re-applies it when a recorded outcome is injected instead of re-executed
+// (INV-4). A nil/empty delta maps to a nil mutator (the step had no state
+// effect).
+func deltaMutator(output json.RawMessage) (store.Mutator, error) {
+	if len(output) == 0 {
+		return nil, nil
+	}
+	var delta map[string]any
+	if err := json.Unmarshal(output, &delta); err != nil {
+		return nil, core.NewSystemError(core.ErrCodeExecutionFailed,
+			"recorded outcome delta is not parseable").WithCause(err)
+	}
+	if len(delta) == 0 {
+		return nil, nil
+	}
+	return func(state map[string]any) error {
+		for k, v := range delta {
+			state[k] = v
+		}
+		return nil
+	}, nil
 }
 
 // executeStepAttempt runs one attempt of a step's action. A panic inside the

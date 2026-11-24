@@ -60,11 +60,16 @@ func BuildTrigger(nodeID string, def NodeDefinition, config map[string]any) (*pi
 	if c, ok := config["cron"].(string); ok && c != "" {
 		cron = c
 	}
+	var idemKey string
+	if k, ok := config["idempotencyKey"].(string); ok && k != "" {
+		idemKey = k
+	}
 	return &pipeline.WorkflowTrigger{
-		ID:        nodeID,
-		Event:     event,
-		Predicate: func(events.PipelineEvent) bool { return true },
-		Cron:      cron,
+		ID:             nodeID,
+		Event:          event,
+		Predicate:      func(events.PipelineEvent) bool { return true },
+		Cron:           cron,
+		IdempotencyKey: idemKey,
 	}, nil
 }
 

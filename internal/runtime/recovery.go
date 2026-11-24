@@ -108,6 +108,9 @@ func (rt *WorkflowRuntime) resumeRunContext(
 		RunEnv:       rt.env,
 		SecretLookup: rt.secretLookup(),
 		WorkflowHash: wfHash,
+		LogPolicy:    rt.logPolicy,
+		Classifier:   rt.classifier,
+		CrashHook:    rt.crashHook,
 	})
 
 	if rebuild != nil {
@@ -266,7 +269,10 @@ func (rt *WorkflowRuntime) Recover(ctx context.Context) {
 	sort.Strings(runIDs)
 
 	var pending []*pendingPause
+	var recons []*pendingRecon
+	var resumes []*pendingResume
 	terminal, inFlight := 0, 0
+	intentReader, canReadIntents := rt.actionLog.(actionlog.IntentReader)
 	for _, runID := range runIDs {
 		// Idempotency: a run this runtime already knows about (live,
 		// paused, or previously recovered) is not reclassified.
@@ -285,7 +291,20 @@ func (rt *WorkflowRuntime) Recover(ctx context.Context) {
 		last := entries[len(entries)-1]
 		meta := metaFromEntries(runID, entries)
 
+		// P1-G6/P3-G2: open intents outrank every other classification —
+		// a run whose effect outcome is unknown is needs-reconciliation,
+		// never auto-resumed, whatever its last entry says.
+		var openIntents []actionlog.Entry
+		if canReadIntents {
+			if intents, ierr := intentReader.OpenIntents(ctx, runID); ierr == nil {
+				openIntents = intents
+			}
+		}
+
 		switch {
+		case len(openIntents) > 0:
+			meta.Status = timeline.StatusNeedsReconciliation
+			recons = append(recons, &pendingRecon{runID: runID, pipelineID: last.PipelineID, defHash: last.DefHash})
 		case last.Kind == actionlog.KindPipelineCompleted || last.Kind == actionlog.KindPipelineFailed:
 			terminal++
 		case last.Kind == actionlog.KindCheckpoint:
@@ -298,8 +317,14 @@ func (rt *WorkflowRuntime) Recover(ctx context.Context) {
 					"runId", runID, "pipelineId", last.PipelineID)
 			}
 		default:
+			// In-flight with no open intents (P3-G1, and the CP1/CP6
+			// recoveries of P1-G6): auto-resumed when the workflow
+			// registers — the replayer derives the resume address from
+			// the log's stage boundaries.
 			inFlight++
-			rt.logger.Warn("recover: run was in-flight when the process died; not auto-continued (no checkpoint to resume from)",
+			meta.Status = timeline.StatusRecording
+			resumes = append(resumes, &pendingResume{runID: runID, pipelineID: last.PipelineID, defHash: last.DefHash})
+			rt.logger.Info("recover: run was in-flight when the process died; staged for auto-resume at workflow registration",
 				"runId", runID, "pipelineId", last.PipelineID, "lastKind", string(last.Kind))
 		}
 		rt.putRunMetaIfAbsent(meta)
@@ -314,11 +339,95 @@ func (rt *WorkflowRuntime) Recover(ctx context.Context) {
 			rt.pendingPauses[p.runID] = p
 		}
 	}
+	if rt.pendingRecons == nil {
+		rt.pendingRecons = make(map[string]*pendingRecon)
+	}
+	for _, p := range recons {
+		if _, exists := rt.pendingRecons[p.runID]; !exists {
+			rt.pendingRecons[p.runID] = p
+		}
+	}
+	if rt.pendingResumes == nil {
+		rt.pendingResumes = make(map[string]*pendingResume)
+	}
+	for _, p := range resumes {
+		if _, exists := rt.pendingResumes[p.runID]; !exists {
+			rt.pendingResumes[p.runID] = p
+		}
+	}
 	rt.mu.Unlock()
 
 	if len(runIDs) > 0 {
 		rt.logger.Info("recover: action-log scan complete",
-			"runs", len(runIDs), "terminal", terminal, "pendingPause", len(pending), "inFlight", inFlight)
+			"runs", len(runIDs), "terminal", terminal, "pendingPause", len(pending),
+			"needsReconciliation", len(recons), "inFlight", inFlight)
+	}
+}
+
+// bindPendingEffects completes the staged effect-safety recoveries for the
+// pipelines this newly registered workflow defines (P1-G6/P3-G1/P3-G2):
+// needs-reconciliation runs park; in-flight runs without open intents
+// auto-resume once — under a new rerun index, through the same global gate
+// as any fresh run.
+func (rt *WorkflowRuntime) bindPendingEffects(record *workflowRecord) {
+	if record == nil || record.workflow == nil {
+		return
+	}
+	rt.mu.Lock()
+	var recons []*pendingRecon
+	for _, p := range rt.pendingRecons {
+		if workflowDefinesPipeline(record.workflow, p.pipelineID) {
+			recons = append(recons, p)
+		}
+	}
+	var resumes []*pendingResume
+	for _, p := range rt.pendingResumes {
+		if workflowDefinesPipeline(record.workflow, p.pipelineID) {
+			resumes = append(resumes, p)
+		}
+	}
+	for _, p := range recons {
+		delete(rt.pendingRecons, p.runID)
+	}
+	for _, p := range resumes {
+		delete(rt.pendingResumes, p.runID)
+	}
+	rt.mu.Unlock()
+
+	for _, p := range recons {
+		// H1.2: a drifted definition refuses the park binding; the entry
+		// stays staged for the matching workflow.
+		if err := rt.checkDefinitionDrift(p.runID, p.defHash, record, "recovery park"); err != nil {
+			rt.logger.Error("recover: needs-reconciliation run NOT parked — definition drift",
+				"runId", p.runID, "pipelineId", p.pipelineID, "error", err)
+			continue
+		}
+		pr := &parkedRecon{
+			runID:      p.runID,
+			workflowID: record.workflow.ID,
+			pipelineID: p.pipelineID,
+			defHash:    p.defHash,
+		}
+		if reader, ok := rt.actionLog.(actionlog.IntentReader); ok {
+			if intents, err := reader.OpenIntents(context.Background(), p.runID); err == nil {
+				pr.intents = intents
+			}
+		}
+		rt.parkNeedsReconciliation(pr)
+	}
+
+	for _, p := range resumes {
+		if err := rt.checkDefinitionDrift(p.runID, p.defHash, record, "recovery resume"); err != nil {
+			rt.logger.Error("recover: in-flight run NOT auto-resumed — definition drift",
+				"runId", p.runID, "pipelineId", p.pipelineID, "error", err)
+			continue
+		}
+		pending := p
+		go rt.reexecuteRun(record, pending.runID, rt.bindTriggerID(record, pending.pipelineID), pending.pipelineID)
+	}
+	if len(recons)+len(resumes) > 0 {
+		rt.logger.Info("recover: bound effect-safety recoveries for registered workflow",
+			"workflowId", record.workflow.ID, "parked", len(recons), "autoResumed", len(resumes))
 	}
 }
 

@@ -68,6 +68,15 @@ const (
 	// Sub-pipelines
 	KindSubpipelineForked EntryKind = "subpipeline_forked"
 	KindSubpipelineJoined EntryKind = "subpipeline_joined"
+
+	// Trigger idempotency (spec P1-G9): one durable claim per
+	// (workflow, trigger, business key); duplicates within the retention
+	// window start no second run.
+	KindTriggerDedupe EntryKind = "trigger_dedupe"
+
+	// Operator actions (spec P3-G6): retry / abandon / force-fail with
+	// actor and reason, recorded in the log.
+	KindOperatorAction EntryKind = "operator_action"
 )
 
 // Entry is a durable fact in the action log. Records every significant

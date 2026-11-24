@@ -45,7 +45,7 @@ func TestStepPanicRecovered(t *testing.T) {
 	err := ExecuteStageSteps(
 		context.Background(), "run-1", "pipe-1", stage, events.EventPath{}, st,
 		events.NewMemoryScopedBus(), zap.NewNop().Sugar(), "", nil, nil, nil,
-		nil, 0,
+		nil, 0, nil,
 	)
 	require.Error(t, err)
 	require.True(t, strings.Contains(err.Error(), "panicked"), "error should report the panic, got: %v", err)
@@ -70,7 +70,7 @@ func TestStepPanicRecovered(t *testing.T) {
 	require.NoError(t, ExecuteStageSteps(
 		context.Background(), "run-1", "pipe-1", healthy, events.EventPath{}, st,
 		events.NewMemoryScopedBus(), zap.NewNop().Sugar(), "", nil, nil, nil,
-		nil, 0,
+		nil, 0, nil,
 	))
 	_ = st.Read(func(state map[string]any) error { ok = state["ok"]; return nil })
 	require.Equal(t, true, ok)
@@ -102,7 +102,7 @@ func TestStepPanicRetries(t *testing.T) {
 	require.NoError(t, ExecuteStageSteps(
 		context.Background(), "run-1", "pipe-1", stage, events.EventPath{}, st,
 		events.NewMemoryScopedBus(), zap.NewNop().Sugar(), "", nil, nil, nil,
-		nil, 0,
+		nil, 0, nil,
 	))
 	require.Equal(t, 2, attempts, "panicking attempt must be retried")
 	var done any
@@ -149,7 +149,7 @@ func TestSubpipelinePanicRecovered(t *testing.T) {
 	results, err := ExecuteSubPipelines(
 		context.Background(), "run-1", "parent", stage, events.EventPath{}, parent,
 		events.NewMemoryScopedBus(), zap.NewNop().Sugar(), nil, nil, nil, nil,
-		nil, 0, "",
+		nil, 0, "", nil,
 	)
 	// The panic is a per-child failure, not an infrastructural error.
 	require.NoError(t, err)

@@ -138,6 +138,10 @@ func (rt *WorkflowRuntime) Register(wf *pipeline.Workflow, opts RegisterOptions)
 	// pipeline it has no definition for.
 	rt.bindPendingPauses(record)
 
+	// P1-G6/P3-G1: bind the effect-safety recoveries — needs-reconciliation
+	// parks and auto-resumable in-flight runs.
+	rt.bindPendingEffects(record)
+
 	return nil
 }
 

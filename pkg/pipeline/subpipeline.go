@@ -46,6 +46,7 @@ func ExecuteSubPipelines(
 	actLog actionlog.Store,
 	rerunIndex int,
 	wfHash string,
+	controls *StepControls,
 ) ([]PipelineRunResult, error) {
 	if len(stage.Pipelines) == 0 {
 		return nil, nil
@@ -143,6 +144,9 @@ func ExecuteSubPipelines(
 				RerunIndex:       rerunIndex,
 				ResourceResolver: resolver,
 				WorkflowHash:     wfHash,
+				LogPolicy:        controls.policy(),
+				Classifier:       controls.classifierOrNil(),
+				CrashHook:        controls.crashHookOrNil(),
 			})
 
 			var childRunContext *RunContextImpl

@@ -147,31 +147,65 @@ func (rp *Replayer) walkDef(ctx context.Context, def *pipeline.PipelineDefinitio
 			// not depend on map luck — sorted step IDs, pinned by golden
 			// vectors).
 			for _, step := range sortedSteps(stage.Steps) {
-				if step.Effect == int(pipeline.EffectSideEffecting) {
+				if pipeline.Effect(step.Effect).IsEffectful() {
 					recorded := byStep[step.ID]
-					if len(recorded) > 0 {
+					// Any outcome fact: the P1-G2 bracket's step_outcome,
+					// or a legacy completion/failure record.
+					hasOutcome := false
+					for _, e := range recorded {
+						switch e.Kind {
+						case actionlog.KindStepOutcome, actionlog.KindStepCompleted, actionlog.KindStepFailed:
+							hasOutcome = true
+						}
+					}
+					if hasOutcome {
 						// Effectful step has recorded outcomes: inject ALL
 						// of them in seq order (S.1 canonical seq-fold —
 						// retries and loop iterations each appended a
 						// delta; replaying the sequence reproduces the
 						// final state). Don't re-execute — side effects
-						// must not be duplicated.
+						// must not be duplicated (INV-4).
 						if err := applyRecordedDeltas(st, recorded); err != nil {
 							return StepAddress{}, fmt.Errorf(
 								"apply recorded deltas for step %s: %w", step.ID, err)
 						}
 						continue
 					}
-					// Not yet recorded — this is where forward
-					// execution resumes.
+					if hasIntentOnly(recorded) && pipeline.Effect(step.Effect).ReconcilesOnUnknown() {
+						// Open intent, no outcome, reconcilable or
+						// irreversible class: the outcome is UNKNOWN — the
+						// rebuild must not offer the step for re-execution
+						// (P1-G7, INV-3). Signal the park.
+						return StepAddress{}, &pipeline.NeedsReconciliationError{
+							PipelineID:  def.ID,
+							StageID:     stage.ID,
+							StepID:      step.ID,
+							EffectClass: pipeline.Effect(step.Effect),
+							Cause: fmt.Errorf("open intent with no recorded outcome for step %s — reconcile before resuming",
+								step.ID),
+						}
+					}
+					// Not yet recorded (or retry-safe with an open
+					// intent): this is where forward execution resumes.
 					return StepAddress{Stage: stage.ID, Step: step.ID}, nil
 				}
-				// Pure: re-execute for real against reconstructed state.
+				// Pure: re-execute for real against reconstructed state. A
+				// step that fails under replay stopped the recorded run
+				// here — forward execution resumes at it (it re-runs,
+				// possibly succeeding this time) instead of the whole
+				// rebuild failing.
 				if err := replayStep(ctx, st, step); err != nil {
-					return StepAddress{}, fmt.Errorf(
-						"replay pure step %s: %w", step.ID, err)
+					return StepAddress{Stage: stage.ID, Step: step.ID}, nil
 				}
 			}
+		}
+
+		// A stage whose failure was its last lifecycle fact is where the
+		// recorded run STOPPED (P0-G4/P1-G4): forward execution re-enters
+		// the stage — recorded outcomes inject, failed steps re-run —
+		// instead of advancing past the failure.
+		if idx.stageFailedTerminally(stage.ID) {
+			return StepAddress{Stage: stage.ID}, nil
 		}
 
 		// All steps/children in this stage processed. Check routing.
@@ -284,6 +318,7 @@ func (rp *Replayer) replaySubpipelineStage(ctx context.Context, stage pipeline.S
 		return childResume{}, err
 	}
 
+	ownIdx := buildLogIndex(groups[stage.ID])
 	for i := range resolved {
 		child := &resolved[i]
 
@@ -297,7 +332,17 @@ func (rp *Replayer) replaySubpipelineStage(ctx context.Context, stage pipeline.S
 			return childResume{}, fmt.Errorf("replay subpipeline %s: %w", child.ID, err)
 		}
 		if addr.Stage != "" {
-			return childResume{index: i, Stage: addr.Stage, Step: addr.Step}, nil
+			// A child that stopped on a failure was CONSUMED when the
+			// parent recorded a routing decision after the child's last
+			// fact (try-catch caught the body failure and routed to the
+			// catch arm): that failure is recorded history, not a resume
+			// point. Only an unconsumed failure bubbles.
+			childLast := childLastFactSeq(groups[child.ID])
+			if childLast > 0 && ownIdx.lastSeq(stage.ID) > childLast {
+				// Consumed: fall through to the failed-child merge.
+			} else {
+				return childResume{index: i, Stage: addr.Stage, Step: addr.Step}, nil
+			}
 		}
 
 		if err := mergeChildResult(st, child, childStore, stage, i, len(resolved), groups[child.ID]); err != nil {
@@ -305,6 +350,23 @@ func (rp *Replayer) replaySubpipelineStage(ctx context.Context, stage pipeline.S
 		}
 	}
 	return childResume{}, nil
+}
+
+// childLastFactSeq returns the highest seq among a child instance's
+// lifecycle facts (stage completions, failures, routes, checkpoints).
+func childLastFactSeq(entries []actionlog.Entry) uint64 {
+	var max uint64
+	for _, e := range entries {
+		switch e.Kind {
+		case actionlog.KindStageCompleted, actionlog.KindStageFailed,
+			actionlog.KindRouted, actionlog.KindCheckpoint,
+			actionlog.KindPipelineCompleted, actionlog.KindPipelineFailed:
+			if e.Seq > max {
+				max = e.Seq
+			}
+		}
+	}
+	return max
 }
 
 // mergeChildResult applies the runtime's post-join merge semantics for one
@@ -446,14 +508,33 @@ func (rp *Replayer) foldDef(ctx context.Context, def *pipeline.PipelineDefinitio
 // recorded delta for an effectful step (a no-op when the step has no
 // recording yet), or re-execution for a pure step.
 func foldStep(ctx context.Context, st store.Store, byStep map[string][]actionlog.Entry, step pipeline.Step) error {
-	if step.Effect == int(pipeline.EffectSideEffecting) {
+	if pipeline.Effect(step.Effect).IsEffectful() {
 		recorded := byStep[step.ID]
 		if len(recorded) == 0 {
 			return nil
 		}
 		return applyRecordedDeltas(st, recorded)
 	}
-	return replayStep(ctx, st, step)
+	// A pure step that fails under replay contributed nothing to the
+	// recorded state (the run stopped at it): the projection skips it
+	// instead of failing the whole StateAt query.
+	_ = replayStep(ctx, st, step)
+	return nil
+}
+
+// hasIntentOnly reports whether the step's recorded entries are intent
+// brackets with no outcome of any kind.
+func hasIntentOnly(entries []actionlog.Entry) bool {
+	if len(entries) == 0 {
+		return false
+	}
+	for _, e := range entries {
+		switch e.Kind {
+		case actionlog.KindStepOutcome, actionlog.KindStepCompleted, actionlog.KindStepFailed:
+			return false
+		}
+	}
+	return true
 }
 
 // sortedSteps returns a definition's steps ordered by ID — a

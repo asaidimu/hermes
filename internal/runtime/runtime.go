@@ -172,6 +172,28 @@ type Options struct {
 	// dropped at drain time instead of resuming a wait with stale data.
 	// Zero (default) = no expiry.
 	EventTTL time.Duration
+	// LogFailurePolicy (spec P1-G1): "fail-closed" or "warn" (default).
+	// Fail-closed aborts a step whose intent append fails BEFORE the effect
+	// (INV-6) and parks a run whose outcome append fails as
+	// needs-reconciliation.
+	LogFailurePolicy string
+	// StrictProfile (spec §2, P2-G4, P4-G5): a per-workflow durability
+	// level. When true the runtime defaults to the fail-closed log policy
+	// and the require-same definition drift policy. A durability level,
+	// not a domain notion.
+	StrictProfile bool
+	// ErrorClassifier (spec P1-G5) classifies step errors for retry
+	// policy; nil: pipeline.ClassifyError.
+	ErrorClassifier pipeline.Classifier
+	// CrashHook (spec P1-G6) is invoked at the six crash points of the
+	// effectful step path. Test infrastructure only; nil in production.
+	CrashHook func(point string)
+	// TriggerDedupe (spec P1-G9) records durable claims for triggers that
+	// declare an idempotency business key. Nil: no dedupe (legacy).
+	TriggerDedupe DedupeStore
+	// TriggerDedupeWindow (spec P1-G9) bounds how long a claim suppresses
+	// duplicate triggers. Zero: claims never expire.
+	TriggerDedupeWindow time.Duration
 }
 
 // Mode mirrors the TS WorkflowExecutionMode. It controls per-workflow run
@@ -308,6 +330,21 @@ type WorkflowRuntime struct {
 	janitorStop     chan struct{}
 	janitorDone     chan struct{}
 	janitorStopOnce sync.Once
+
+	// Effect-safety state (spec Phase 1/3):
+	// needsRecon parks runs whose effect outcome is unknown.
+	needsRecon map[string]*parkedRecon
+	// pendingRecons / pendingResumes stage Recover's findings until their
+	// workflow registers (bindPendingEffects consumes them).
+	pendingRecons  map[string]*pendingRecon
+	pendingResumes map[string]*pendingResume
+	// logPolicy / classifier / crashHook mirror their Options.
+	logPolicy  string
+	classifier pipeline.Classifier
+	crashHook  func(point string)
+	// triggerDedupe + dedupeWindow mirror Options.TriggerDedupe.
+	triggerDedupe DedupeStore
+	dedupeWindow  time.Duration
 }
 
 // pausedRun tracks a pipeline that is paused waiting for specific event(s).
@@ -418,6 +455,9 @@ func NewWorkflowRuntime(opts Options) *WorkflowRuntime {
 		pausedByEvent:        make(map[string]map[string]*pausedRun),
 		runMetas:             make(map[string]*timeline.RunTimelineMeta),
 		pendingPauses:        make(map[string]*pendingPause),
+		needsRecon:           make(map[string]*parkedRecon),
+		pendingRecons:        make(map[string]*pendingRecon),
+		pendingResumes:       make(map[string]*pendingResume),
 		runHistoryTTL:        opts.RunHistoryTTL,
 		startedAt:            time.Now(),
 		disableFoldSnapshots: opts.DisableFoldSnapshots,
@@ -427,6 +467,22 @@ func NewWorkflowRuntime(opts Options) *WorkflowRuntime {
 		maxActiveRuns:        opts.MaxActiveRuns,
 		eventTTL:             opts.EventTTL,
 		runGate:              newRunGate(opts.MaxActiveRuns),
+		logPolicy:            pipeline.NormalizeLogPolicy(opts.LogFailurePolicy),
+		classifier:           opts.ErrorClassifier,
+		crashHook:            opts.CrashHook,
+		triggerDedupe:        opts.TriggerDedupe,
+		dedupeWindow:         opts.TriggerDedupeWindow,
+	}
+	// Strict profile (spec §2): a durability level. It defaults the log
+	// policy to fail-closed and the drift policy to require-same — a
+	// caller that set either explicitly keeps its choice.
+	if opts.StrictProfile {
+		if pipeline.NormalizeLogPolicy(opts.LogFailurePolicy) == pipeline.LogPolicyWarn && opts.LogFailurePolicy == "" {
+			rt.logPolicy = pipeline.LogPolicyFailClosed
+		}
+		if opts.DefinitionPolicy == "" {
+			rt.definitionPolicy = "require-same"
+		}
 	}
 	rt.startHistoryJanitor()
 	// rt.actionLog nil = logging disabled (R.3 deleted NopLog).

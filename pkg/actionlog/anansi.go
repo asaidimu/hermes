@@ -177,8 +177,8 @@ func (s *AnansiStore) SaveFoldSnapshot(ctx context.Context, snap FoldSnapshot) e
 	// panics on missing records in the current anansi version — the read
 	// path below avoids it too.) writeMu serializes the pair so two
 	// concurrent saves cannot interleave delete/create for one attempt.
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+	s.tableMu.Lock()
+	defer s.tableMu.Unlock()
 	_ = s.snapshots.DeleteByID(ctx, id) // not-found is fine
 	model := document.New(doc)
 	model.ID = id
@@ -195,6 +195,8 @@ func (s *AnansiStore) LoadFoldSnapshot(ctx context.Context, runID string, rerunI
 		Where(data.DocumentIDField).Eq(id).
 		Limit(1).
 		Build()
+	s.tableMu.RLock()
+	defer s.tableMu.RUnlock()
 	docs, err := s.snapshots.Read(ctx, &q)
 	if err != nil {
 		return nil, err
@@ -260,14 +262,14 @@ type AnansiStore struct {
 	heads  *anansicollection.ModelCollection[*ChainHeadDoc]
 	shards [seqShardCount]seqShard
 
-	// writeMu serializes the DB write itself. The INSERT is the only
-	// critical section — the expensive work (seq assignment, marshal)
-	// stays shard-local — and single-writer backends (sqlite) reject
-	// concurrent writes with transient lock errors, which would otherwise
-	// punch seq gaps into a run's log. One mutex around a cheap INSERT is
-	// the honest constraint; the O(n) array rewrite this replaced
-	// serialized far more.
-	writeMu sync.Mutex
+	// tableMu serializes DB access: writes exclusive, reads shared —
+	// mirroring sqlite's own shared-cache table locking so a hot-path
+	// read (the per-step intent lookup, spec P1) can never collide with a
+	// concurrent append's INSERT ("database table is locked"), which
+	// would silently punch seq gaps and drop durable intent/outcome
+	// records. The expensive work (seq assignment, marshal) stays outside
+	// the critical sections.
+	tableMu sync.RWMutex
 }
 
 var _ Store = (*AnansiStore)(nil)
@@ -317,6 +319,8 @@ func (s *AnansiStore) maxSeq(ctx context.Context, runID string, rerunIndex int) 
 		OrderByDesc("seq").
 		Limit(1).
 		Build()
+	s.tableMu.RLock()
+	defer s.tableMu.RUnlock()
 	docs, err := s.models.Read(ctx, &q)
 	if err != nil {
 		return 0, err
@@ -391,9 +395,9 @@ func (s *AnansiStore) Append(ctx context.Context, entry Entry) (uint64, error) {
 		Data:       string(dataBytes),
 	})
 	model.ID = entryDocID(entry.RunID, entry.RerunIndex, entry.Seq)
-	s.writeMu.Lock()
+	s.tableMu.Lock()
 	_, err = s.models.Create(ctx, model)
-	s.writeMu.Unlock()
+	s.tableMu.Unlock()
 	if err != nil {
 		return 0, err
 	}
@@ -411,6 +415,8 @@ func (s *AnansiStore) lastEntryHash(ctx context.Context, runID string, rerunInde
 		OrderByDesc("seq").
 		Limit(1).
 		Build()
+	s.tableMu.RLock()
+	defer s.tableMu.RUnlock()
 	docs, err := s.models.Read(ctx, &q)
 	if err != nil {
 		return "", err
@@ -446,8 +452,8 @@ func (s *AnansiStore) AnchorChain(ctx context.Context, runID string) (ChainHead,
 	}
 
 	id := headDocID(runID)
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+	s.tableMu.Lock()
+	defer s.tableMu.Unlock()
 	_ = s.heads.DeleteByID(ctx, id) // absent is fine
 	model := document.New(&ChainHeadDoc{
 		RunID:    runID,
@@ -467,6 +473,8 @@ func (s *AnansiStore) ReadChainHead(ctx context.Context, runID string) (ChainHea
 		Where("runId").Eq(runID).
 		Limit(1).
 		Build()
+	s.tableMu.RLock()
+	defer s.tableMu.RUnlock()
 	docs, err := s.heads.Read(ctx, &q)
 	if err != nil {
 		return ChainHead{}, false, err
@@ -491,6 +499,8 @@ func (s *AnansiStore) All(ctx context.Context, runID string, rerunIndex int) ([]
 		Where("rerunIndex").Eq(rerunIndex).
 		OrderByAsc("seq").
 		Build()
+	s.tableMu.RLock()
+	defer s.tableMu.RUnlock()
 	docs, err := s.models.Read(ctx, &q)
 	if err != nil {
 		return nil, err
@@ -544,6 +554,8 @@ func (s *AnansiStore) Count(ctx context.Context, runID string, rerunIndex int) (
 
 func (s *AnansiStore) LatestRerunIndex(ctx context.Context, runID string) (int, error) {
 	q := query.NewQueryBuilder().Where("runId").Eq(runID).Build()
+	s.tableMu.RLock()
+	defer s.tableMu.RUnlock()
 	docs, err := s.models.Read(ctx, &q)
 	if err != nil {
 		return -1, err
@@ -565,6 +577,8 @@ func (s *AnansiStore) LatestRerunIndex(ctx context.Context, runID string) (int, 
 // v2.1 H3): distinct run ids, entry rows, and serialized row bytes. A full
 // scan — diagnostics, not a hot-path read.
 func (s *AnansiStore) StorageUsage(ctx context.Context) (LogUsage, error) {
+	s.tableMu.RLock()
+	defer s.tableMu.RUnlock()
 	docs, err := s.models.Read(ctx, &query.Query{})
 	if err != nil {
 		return LogUsage{}, err
@@ -588,7 +602,9 @@ func (s *AnansiStore) StorageUsage(ctx context.Context) (LogUsage, error) {
 // they were derived from are gone — keeping them would be a lie).
 // Cold path: one full scan to classify, then per-run deletes.
 func (s *AnansiStore) PruneRuns(ctx context.Context, olderThan time.Time) (int, error) {
+	s.tableMu.RLock()
 	docs, err := s.models.Read(ctx, &query.Query{})
+	s.tableMu.RUnlock()
 	if err != nil {
 		return 0, err
 	}
@@ -637,6 +653,8 @@ func (s *AnansiStore) PruneRuns(ctx context.Context, olderThan time.Time) (int, 
 // to find runs whose recovery must be completed after a restart; it is
 // a cold-path scan, not a hot-path read.
 func (s *AnansiStore) Runs(ctx context.Context) ([]RunRef, error) {
+	s.tableMu.RLock()
+	defer s.tableMu.RUnlock()
 	docs, err := s.models.Read(ctx, &query.Query{})
 	if err != nil {
 		return nil, err

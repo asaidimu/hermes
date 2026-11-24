@@ -37,6 +37,9 @@ type TypedRunContext[C any] struct {
 	// immediate use only: never write them into state, checkpoints, or
 	// event payloads.
 	Secret func(key string) (any, bool)
+	// IdempotencyKey (spec P1-G3): the deterministic key for this
+	// effectful step visit — send it to providers (INV-2).
+	IdempotencyKey string
 }
 
 // typedContext flattens an erased NodeRunContext into the typed form.
@@ -53,6 +56,8 @@ func typedContext[C any](n NodeRunContext, cfg *C) *TypedRunContext[C] {
 		Logger:    n.Logger,
 		Env:       n.Env,
 		Secret:    n.Secret,
+
+		IdempotencyKey: n.IdempotencyKey,
 	}
 }
 
@@ -91,6 +96,9 @@ type TypedDefinition[C any] struct {
 	ResourceInit        func(context.Context, *TypedRunContext[C]) (any, error)
 	ResourceEnd         func(context.Context, *TypedRunContext[C], any) error
 	ValidateConfig      func(*C) error
+	// Reconcile (spec P1-G8) resolves an open intent's status with the
+	// provider. See NodeReconciler.
+	Reconcile func(ctx context.Context, nCtx *TypedRunContext[C], intent ReconcileIntent) ReconcileResult
 	// Effect classifies this node kind for event-sourced replay purposes
 	// (see effect.go). Required: Define propagates it unchanged onto the
 	// erased NodeDefinition, and Register panics if it's left unset. Every
@@ -130,6 +138,19 @@ func Define[C any](def TypedDefinition[C]) NodeDefinition {
 		HandlesJS:    def.HandlesJS,
 		ConfigSchema: schemaJSON,
 		Effect:       def.Effect,
+	}
+
+	// Wrap Reconcile: bind raw map → *C, call the typed reconciler.
+	if def.Reconcile != nil {
+		typedReconcile := def.Reconcile
+		schema := schemaJSON
+		d.Reconcile = func(ctx context.Context, n NodeRunContext, intent ReconcileIntent) ReconcileResult {
+			var cfg C
+			if err := bindFromMap(n.Config, schema, &cfg); err == nil {
+				return typedReconcile(ctx, typedContext[C](n, &cfg), intent)
+			}
+			return typedReconcile(ctx, typedContext[C](n, new(C)), intent)
+		}
 	}
 
 	// Wrap Handles: bind raw map → *C, call typed callback.

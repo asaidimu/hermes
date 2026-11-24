@@ -74,21 +74,27 @@ func TestActionLogRecordsEffectfulSteps(t *testing.T) {
 	entries, err := log.All(ctx, "run-actionlog", 0)
 	require.NoError(t, err)
 
-	// S.1: every step records ONE KindStepCompleted (the former
-	// KindEffectCompleted duplicate for effectful steps is gone) —
-	// 2 effectful + 1 pure = 3 — plus 2 KindRouted (one per stage router
-	// decision).
+	// P1-G2 (updated with the intent/outcome bracket): every step records
+	// exactly ONE completion fact — effectful steps a KindStepOutcome (the
+	// bracket's outcome), pure steps a KindStepCompleted — and each
+	// effectful step additionally brackets itself with ONE KindStepIntent.
+	// 2 effectful + 1 pure = 3 completion facts, 2 intents.
 	completions := 0
+	intents := 0
 	for _, e := range entries {
 		switch e.Kind {
-		case actionlog.KindStepCompleted:
+		case actionlog.KindStepCompleted, actionlog.KindStepOutcome:
 			completions++
 			require.NotEmpty(t, e.StepID, "completion entry must have StepID")
 			require.NotEmpty(t, e.StageID, "completion entry must have StageID")
+		case actionlog.KindStepIntent:
+			intents++
+			require.NotEmpty(t, e.IdempotencyKey, "intent entry must carry its idempotency key")
 		}
 	}
 
 	require.Equal(t, 3, completions, "one completion record per step — no effect duplicates")
+	require.Equal(t, 2, intents, "one intent bracket per effectful step")
 }
 
 // TestActionLogRecordsRoutingDecisions verifies that routing decisions are

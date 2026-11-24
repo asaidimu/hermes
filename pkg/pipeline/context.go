@@ -59,6 +59,18 @@ type RunContextImpl struct {
 	// by subpipeline children so their checkpoints carry the same workflow
 	// identity. Empty = unstamped.
 	wfHash string
+
+	// controls (spec P1) carries the effect-safety configuration: log
+	// failure policy, error classifier, crash hook, and the visit counter
+	// feeding idempotency keys. Nil: legacy behaviour.
+	controls *StepControls
+
+	// visits (spec P1-G3): completed-visit count per (pipelineID, stageID),
+	// seeded lazily from the log's stage_completed entries (the log is the
+	// authority — a restart or re-execution of a run reconstructs the same
+	// counts) and bumped in memory after each stage completion.
+	visits   map[string]int
+	visitsMu sync.Mutex
 }
 
 func NewRunContext(
@@ -82,6 +94,67 @@ func NewRunContext(
 		entryAddress: entryAddr,
 	}
 }
+
+// visitCount returns the completed-visit count of (pipelineID, stageID):
+// the number of stage_completed entries the log holds for it, memoized.
+// The visit component of idempotency keys (spec P1-G3): a stage re-entered
+// after completion (a new loop iteration) is a new visit; a stage re-entered
+// after FAILURE is the same visit — so its effects re-use their keys.
+func (r *RunContextImpl) visitCount(pipelineID, stageID string) int {
+	key := pipelineID + "\x1f" + stageID
+	r.visitsMu.Lock()
+	defer r.visitsMu.Unlock()
+	if r.visits == nil {
+		r.visits = make(map[string]int)
+	}
+	if v, ok := r.visits[key]; ok {
+		return v
+	}
+	v := r.countStageCompletions(pipelineID, stageID)
+	r.visits[key] = v
+	return v
+}
+
+// countStageCompletions scans the durable log for the stage's completed
+// visits across every attempt.
+func (r *RunContextImpl) countStageCompletions(pipelineID, stageID string) int {
+	if r.actionLog == nil {
+		return 0
+	}
+	ctx := context.Background()
+	latest, err := r.actionLog.LatestRerunIndex(ctx, r.runID)
+	if err != nil || latest < 0 {
+		return 0
+	}
+	count := 0
+	for idx := 0; idx <= latest; idx++ {
+		entries, err := r.actionLog.All(ctx, r.runID, idx)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.Kind == actionlog.KindStageCompleted && e.PipelineID == pipelineID && e.StageID == stageID {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// bumpVisit records one completed visit of a stage (called after the
+// stage_completed entry is appended).
+func (r *RunContextImpl) bumpVisit(pipelineID, stageID string) {
+	key := pipelineID + "\x1f" + stageID
+	r.visitsMu.Lock()
+	defer r.visitsMu.Unlock()
+	if r.visits == nil {
+		r.visits = make(map[string]int)
+	}
+	r.visits[key]++
+}
+
+// Controls returns the run's effect-safety controls (nil: legacy).
+func (r *RunContextImpl) Controls() *StepControls { return r.controls }
 
 func (r *RunContextImpl) ID() string                        { return r.runID }
 func (r *RunContextImpl) PipelineID() string                { return r.definition.ID }
@@ -284,7 +357,7 @@ func (r *RunContextImpl) Run(ctx context.Context) (PipelineRunResult, error) {
 		if mode == "steps" {
 			// 1. Run stage steps if defined
 			if len(stage.Steps) > 0 {
-				err := ExecuteStageSteps(runCtx, r.runID, r.definition.ID, stage, pipePath, r.store, r.eventBus, r.logger, currentStepID, r.resourceResolver, r.runEnv, r.secretLookup, r.actionLog, r.rerunIndex)
+				err := ExecuteStageSteps(runCtx, r.runID, r.definition.ID, stage, pipePath, r.store, r.eventBus, r.logger, currentStepID, r.resourceResolver, r.runEnv, r.secretLookup, r.actionLog, r.rerunIndex, r.controls)
 				currentStepID = "" // reset step resume targeting after first stage
 				if err != nil {
 					return r.failStage(ctx, pipePath, stage, stageStart, startTime, err)
@@ -340,7 +413,7 @@ func (r *RunContextImpl) Run(ctx context.Context) (PipelineRunResult, error) {
 			})
 
 			subResults, subErr := ExecuteSubPipelines(
-				runCtx, r.runID, r.definition.ID, stage, pipePath, r.store, r.eventBus, r.logger, currentSubAddr, r.resourceResolver, r.runEnv, r.secretLookup, r.actionLog, r.rerunIndex, r.wfHash,
+				runCtx, r.runID, r.definition.ID, stage, pipePath, r.store, r.eventBus, r.logger, currentSubAddr, r.resourceResolver, r.runEnv, r.secretLookup, r.actionLog, r.rerunIndex, r.wfHash, r.controls,
 			)
 			currentSubAddr = nil // reset subpipeline address after first run
 
@@ -533,7 +606,15 @@ func (r *RunContextImpl) Run(ctx context.Context) (PipelineRunResult, error) {
 			Payload:  mustMarshal(map[string]any{"stageId": stage.ID, "stageLabel": stage.Label}),
 			Duration: stageDuration,
 		})
+		// The stage is durably complete: its next entry is a new visit
+		// (spec P1-G3 — loop iterations get fresh idempotency keys).
+		r.bumpVisit(r.definition.ID, stage.ID)
 		r.syncStateMilestone(ctx)
+		// P1-G6 CP6: after stage_completed, before routing. The durable
+		// state here is "stage closed, no routing decision yet".
+		if r.controls != nil {
+			r.controls.crash(CrashAfterStageComplete)
+		}
 
 		// router:evaluated — the client renders the routing decision.
 		hasNext := currentIdx+1 < len(r.definition.Stages)
@@ -599,6 +680,8 @@ func (r *RunContextImpl) Run(ctx context.Context) (PipelineRunResult, error) {
 		Duration: duration,
 	})
 	r.syncStateMilestone(ctx)
+	// Anchor the chain at the terminal boundary (P4-G2).
+	r.anchorChain(ctx)
 
 	return PipelineRunResult{
 		Status:     "succeeded",
@@ -610,8 +693,51 @@ func (r *RunContextImpl) Run(ctx context.Context) (PipelineRunResult, error) {
 }
 
 // failStage emits stage:failure + pipeline:failure and returns the failed run result.
+// An effect-safety park (NeedsReconciliationError) returns the
+// needs-reconciliation status instead of failed (spec P1-G1/P1-G5): the run
+// is not failed, it is waiting for a definitive answer about an effect.
 func (r *RunContextImpl) failStage(ctx context.Context, pipePath events.EventPath, stage Stage, stageStart, runStart time.Time, stageErr error) (PipelineRunResult, error) {
 	duration := time.Since(stageStart).Milliseconds()
+
+	if nr, ok := AsNeedsReconciliation(stageErr); ok {
+		r.eventBus.Emit(ctx, "stage:failure", events.PipelineEvent{
+			RunID:      r.runID,
+			PipelineID: r.definition.ID,
+			Path:       pipePath.Append("stage", stage.ID, stage.Label),
+			Duration:   duration,
+			Payload: map[string]any{
+				"stageId":    stage.ID,
+				"stageLabel": stage.Label,
+				"durationMs": duration,
+				"error":      core.SystemErrorJSON(stageErr),
+				"parked":     "needs-reconciliation",
+			},
+		})
+		r.appendLog(ctx, actionlog.Entry{
+			RunID:    r.runID,
+			Kind:     actionlog.KindStageFailed,
+			Type:     "stage:failure",
+			StageID:  stage.ID,
+			Error:    core.CauseMessage(stageErr),
+			Duration: duration,
+		})
+		r.appendLog(ctx, actionlog.Entry{
+			RunID:    r.runID,
+			Kind:     actionlog.KindPipelineFailed,
+			Type:     "pipeline:failure",
+			Error:    core.CauseMessage(stageErr),
+			Duration: time.Since(runStart).Milliseconds(),
+		})
+		// Anchor the chain at this durability boundary (P4-G2).
+		r.anchorChain(ctx)
+		return PipelineRunResult{
+			Status:     StatusNeedsReconciliation,
+			RunID:      r.runID,
+			PipelineID: r.definition.ID,
+			FinalState: stateSnapshot(r.store),
+			Error:      nr,
+		}, stageErr
+	}
 
 	// Check if the run was aborted — if so, return the aborted result instead
 	// of treating the stage failure as a generic failure.
@@ -768,6 +894,16 @@ func mustMarshal(payload map[string]any) []byte {
 // state document tracks the log without a write per entry.
 type storeSyncer interface {
 	Sync(context.Context) error
+}
+
+// anchorChain writes the run's hash-chain anchor when the log supports it
+// (P4-G2). Called only at durability boundaries: completion, failure, pause.
+func (r *RunContextImpl) anchorChain(ctx context.Context) {
+	if anchoring, ok := r.actionLog.(actionlog.ChainAnchoring); ok {
+		if _, err := anchoring.AnchorChain(ctx, r.runID); err != nil && r.logger != nil {
+			r.logger.Warn("pipeline: chain anchor write failed (tamper-evidence for this boundary is degraded)", "runId", r.runID, "error", err)
+		}
+	}
 }
 
 // syncStateMilestone projects current state for queryability. Best-effort:

@@ -75,6 +75,11 @@ type NodeRunContext struct {
 	// immediate use only: never write them into state, checkpoints, or event
 	// payloads. Returns (nil, false) when unknown or no provider configured.
 	Secret func(key string) (any, bool)
+	// IdempotencyKey (spec P1-G3) is the deterministic, visit-aware key
+	// assigned to this effectful step visit. Node authors MUST send it to
+	// external providers so the engine's at-most-once guarantee holds
+	// (INV-2). Empty for pure steps.
+	IdempotencyKey string
 }
 
 // NodeRunner executes step logic for an executable node.
@@ -93,6 +98,47 @@ type NodeResourceInit func(ctx context.Context, nCtx NodeRunContext) (any, error
 
 // NodeResourceCleanup tears down a resource handle at run completion.
 type NodeResourceCleanup func(ctx context.Context, nCtx NodeRunContext, handle any) error
+
+// ReconcileDecision is a reconciler's answer about an effect whose outcome
+// is unknown (spec P1-G8).
+type ReconcileDecision string
+
+const (
+	// ReconcileSucceeded: the provider reports the effect completed; the
+	// outcome (a state delta) is recorded and the run continues.
+	ReconcileSucceeded ReconcileDecision = "succeeded"
+	// ReconcileFailed: the provider definitively rejected (or definitively
+	// failed) the effect; one new attempt generation may re-run under the
+	// same logical key.
+	ReconcileFailed ReconcileDecision = "failed"
+	// ReconcileUnknown: the provider cannot answer yet; the run stays
+	// parked and is re-queried on backoff.
+	ReconcileUnknown ReconcileDecision = "unknown"
+)
+
+// ReconcileResult carries a reconciler's decision.
+type ReconcileResult struct {
+	Decision ReconcileDecision
+	// Outcome is the state delta recorded for a Succeeded decision.
+	Outcome map[string]any
+	// Err explains a Failed decision.
+	Err error
+}
+
+// NodeReconciler resolves an open intent's status. nCtx carries the run's
+// current state snapshot; intent identifies the effect (its idempotency
+// key is what the node sent the provider).
+type NodeReconciler func(ctx context.Context, nCtx NodeRunContext, intent ReconcileIntent) ReconcileResult
+
+// ReconcileIntent identifies one open effect.
+type ReconcileIntent struct {
+	RunID          string
+	PipelineID     string
+	StageID        string
+	StepID         string
+	NodeKind       string
+	IdempotencyKey string
+}
 
 // NodeDefinition declares the visual and execution metadata for a node.
 type NodeDefinition struct {
@@ -136,6 +182,12 @@ type NodeDefinition struct {
 	// (see effect.go). Required: Register panics if this is left as the
 	// zero value (EffectUnspecified) — there is no safe default.
 	Effect Effect `json:"effect"`
+	// Reconcile (spec P1-G8) resolves the status of an effect whose
+	// outcome is unknown: called by the recovery manager for a run's open
+	// intents (and by pause-style nodes at timeout, spec P2-G2). Required
+	// for EffectReconcilable nodes to be reconcilable at all; the engine
+	// holds no policy content — the node answers from its provider.
+	Reconcile NodeReconciler `json:"-"`
 	// validator is lazily compiled from ConfigSchema on first call to ValidateConfig.
 	validator *definition.DocumentValidator
 	// validateCustom runs optional node-author validation after schema validation.
@@ -249,9 +301,10 @@ func BuildStep(nodeID string, def NodeDefinition, config map[string]any, resourc
 	// build time; see nodeConfigPlan.
 	plan := newNodeConfigPlan(def, config)
 	return pipeline.Step{
-		ID:     nodeID,
-		Label:  def.Label,
-		Effect: int(def.Effect),
+		ID:       nodeID,
+		Label:    def.Label,
+		Effect:   int(def.Effect),
+		NodeKind: def.Kind,
 		Action: func(ctx context.Context, pcxt *pipeline.PipelineContext, state map[string]any) (store.Mutator, error) {
 			if def.Run == nil {
 				return nil, nil
@@ -262,14 +315,15 @@ func BuildStep(nodeID string, def NodeDefinition, config map[string]any, resourc
 				return nil, err
 			}
 			return def.Run(ctx, NodeRunContext{
-				NodeID:    nodeID,
-				RunID:     pcxt.RunID(),
-				Config:    cfg,
-				State:     state,
-				Resources: res,
-				Env:       pcxt.Env(),
-				Secret:    pcxt.ResolveSecret,
-				Logger:    pcxt.Logger(),
+				NodeID:         nodeID,
+				RunID:          pcxt.RunID(),
+				Config:         cfg,
+				State:          state,
+				Resources:      res,
+				Env:            pcxt.Env(),
+				Secret:         pcxt.ResolveSecret,
+				Logger:         pcxt.Logger(),
+				IdempotencyKey: pcxt.IdempotencyKey(),
 			})
 		},
 	}
