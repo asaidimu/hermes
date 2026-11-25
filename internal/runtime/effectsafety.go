@@ -7,6 +7,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"time"
 
@@ -152,6 +153,12 @@ func (rt *WorkflowRuntime) reexecuteRun(record *workflowRecord, runID, triggerID
 				Error:      nr,
 			}
 		}
+		// The replayer reconstructed the run's FULL final state (every
+		// step settled) but the crash ate the terminal facts: finalize
+		// instead of failing — no run is left "recording" forever (P1-G6).
+		if errors.Is(resumeErr, pipeline.ErrRunAlreadyCompleted) {
+			return rt.finalizeRecoveredRun(record, runID, triggerID, pipelineID, rebuild, pdef)
+		}
 		return RunResult{RunID: runID, Status: "failed", Error: resumeErr}
 	}
 
@@ -222,6 +229,46 @@ func (rt *WorkflowRuntime) reexecuteRun(record *workflowRecord, runID, triggerID
 		rt.watchService.OnRunEnded(runID)
 		rt.callOnComplete(record, result)
 	}
+	return result
+}
+
+// finalizeRecoveredRun closes a recovered run whose replay reached its
+// full final state: writes the pipeline_completed fact, records the
+// outcome, and completes the run. The rebuilt store provides the final
+// state (rebuild is re-run for it).
+func (rt *WorkflowRuntime) finalizeRecoveredRun(record *workflowRecord, runID, triggerID, pipelineID string, rebuild pipeline.RebuildFunc, pdef pipeline.PipelineDefinition) RunResult {
+	var finalState map[string]any
+	if rebuild != nil {
+		if st2, _, err := rebuild(context.Background(), runID, pdef.ID); err == nil && st2 != nil {
+			finalState, _ = st2.ExportJSON()
+		}
+	}
+	if rt.actionLog != nil {
+		rt.actionLog.Append(context.Background(), actionlog.Entry{
+			RunID:      runID,
+			PipelineID: pipelineID,
+			Kind:       actionlog.KindPipelineCompleted,
+			Type:       "pipeline:success",
+			Duration:   0,
+		})
+		if anchoring, ok := rt.actionLog.(actionlog.ChainAnchoring); ok {
+			_, _ = anchoring.AnchorChain(context.Background(), runID)
+		}
+	}
+	result := RunResult{
+		RunID:      runID,
+		WorkflowID: record.workflow.ID,
+		TriggerID:  triggerID,
+		PipelineID: pipelineID,
+		OK:         true,
+		Status:     "succeeded",
+		FinalState: finalState,
+	}
+	rt.mu.Lock()
+	rt.outcomes[runID] = result
+	rt.mu.Unlock()
+	rt.setRunStatus(runID, "succeeded")
+	rt.callOnComplete(record, result)
 	return result
 }
 
@@ -302,6 +349,43 @@ func (rt *WorkflowRuntime) registerPausedRun(runID string, record *workflowRecor
 	if samePause && res.Checkpoint.Cron != "" {
 		rt.armCronAutoResume(runID, res.Checkpoint)
 	}
+}
+
+// RetryRun re-executes a FAILED run under the same identity (spec P3-G6
+// subset used by P1-G4's stage-retry proof): the replayer re-enters the
+// failed stage — recorded outcomes inject, failed steps re-run — under a
+// new rerun index, through the same global gate as any fresh segment.
+// The actor and reason are recorded in the log before anything runs.
+func (rt *WorkflowRuntime) RetryRun(ctx context.Context, runID, actor, reason string) RunResult {
+	rt.mu.RLock()
+	outcome, hasOutcome := rt.outcomes[runID]
+	record := rt.workflows[outcome.WorkflowID]
+	rt.mu.RUnlock()
+	if !hasOutcome || record == nil {
+		return RunResult{RunID: runID, Status: "failed",
+			Error: core.NewSystemError(core.ErrCodeNotFound, "no retriable run found for "+runID)}
+	}
+	if outcome.Status == "succeeded" || outcome.Status == "paused" || outcome.Status == "aborted" {
+		return RunResult{RunID: runID, WorkflowID: outcome.WorkflowID, Status: "failed",
+			Error: core.NewSystemError(core.ErrCodeConflict,
+				"run "+runID+" is "+outcome.Status+"; only failed runs can be retried")}
+	}
+
+	if rt.actionLog != nil {
+		payload, _ := json.Marshal(map[string]any{
+			"action": "retry",
+			"actor":  actor,
+			"reason": reason,
+			"runId":  runID,
+		})
+		rt.actionLog.Append(ctx, actionlog.Entry{
+			RunID:   runID,
+			Kind:    actionlog.KindOperatorAction,
+			Type:    "operator:retry",
+			Payload: payload,
+		})
+	}
+	return rt.reexecuteRun(record, runID, outcome.TriggerID, outcome.PipelineID)
 }
 
 // ReconcileRun resolves a parked run's open intents through the owning
@@ -499,6 +583,13 @@ func (d *logDedupe) Claim(ctx context.Context, workflowID, triggerID, key string
 	if at, ok := d.seen[k]; ok && (window <= 0 || now.Sub(at) < window) {
 		return false, nil
 	}
+	// Memo miss (fresh process, evicted): consult the durable record —
+	// claims survive restarts because they ARE log entries (P1-G9).
+	if prior, found, err := d.findClaim(ctx, workflowID, triggerID, key); err == nil && found &&
+		(window <= 0 || now.Sub(prior) < window) {
+		d.seen[k] = prior
+		return false, nil
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"workflowId": workflowID,
 		"triggerId":  triggerID,
@@ -516,4 +607,38 @@ func (d *logDedupe) Claim(ctx context.Context, workflowID, triggerID, key string
 	}
 	d.seen[k] = now
 	return true, nil
+}
+
+// findClaim scans the dedupe pseudo-run's entries for the newest prior
+// claim of this key.
+func (d *logDedupe) findClaim(ctx context.Context, workflowID, triggerID, key string) (time.Time, bool, error) {
+	entries, err := d.log.All(ctx, "dedupe:"+workflowID+":"+triggerID, 0)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	var latest time.Time
+	found := false
+	for _, e := range entries {
+		if e.Kind != actionlog.KindTriggerDedupe || len(e.Payload) == 0 {
+			continue
+		}
+		var payload map[string]any
+		if json.Unmarshal(e.Payload, &payload) != nil {
+			continue
+		}
+		if w, _ := payload["workflowId"].(string); w != workflowID {
+			continue
+		}
+		if tr, _ := payload["triggerId"].(string); tr != triggerID {
+			continue
+		}
+		if kk, _ := payload["key"].(string); kk != key {
+			continue
+		}
+		if e.Timestamp.After(latest) {
+			latest = e.Timestamp
+			found = true
+		}
+	}
+	return latest, found, nil
 }

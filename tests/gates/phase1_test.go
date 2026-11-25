@@ -340,6 +340,10 @@ func TestGate_P1_G5_ErrorClassification(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestGate_P1_G7_EffectTaxonomy(t *testing.T) {
+	// The subtests re-register fx-effect per class; restore the
+	// reconcilable default so later gates observe the canonical fixture.
+	defer RegisterFxEffect(nodekit.EffectReconcilable)
+
 	// Registration without an explicit class still panics.
 	require.Panics(t, func() {
 		nodekit.Register(nodekit.NodeDefinition{Kind: "fx-unclassified", Label: "x", Type: "executable"})

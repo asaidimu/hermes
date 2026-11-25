@@ -248,6 +248,7 @@ func ExecuteStageSteps(
 				"stepId":    sID,
 				"stepLabel": step.Label,
 				"effect":    effectClass.String(),
+				"nodeKind":  step.NodeKind,
 				"attempt":   0,
 			})
 			if _, ierr := actLog.Append(stageCtx, actionlog.Entry{

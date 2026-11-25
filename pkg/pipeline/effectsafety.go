@@ -73,6 +73,13 @@ func IdempotencyKey(runID, pipelineID, stageID, stepID string, visit int) string
 	return hexlib.EncodeToString(h.Sum(nil)[:16])
 }
 
+// ErrRunAlreadyCompleted is returned by the factory's rebuild resume path
+// when the replayer reconstructed the run's FULL final state — every step
+// settled — so there is nothing left to execute. Recovery callers must
+// write the terminal facts (the crash may have eaten them) instead of
+// treating the run as failed.
+var ErrRunAlreadyCompleted = errors.New("run already completed (no resume needed)")
+
 // NeedsReconciliationError signals that an effect's outcome is unknown and
 // the run must park instead of failing or retrying (spec P1-G1/P1-G5):
 // an ambiguous error from a reconcilable/irreversible effect, or a failed

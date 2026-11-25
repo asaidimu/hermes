@@ -9,6 +9,7 @@ var gateRegistry = []string{
 	"T0",
 	// Phase 0
 	"P0-G1", "P0-G2", "P0-G3", "P0-G4",
-	// Phase 1 (implemented subset)
-	"P1-G1", "P1-G2", "P1-G3", "P1-G5", "P1-G7",
+	// Phase 1
+	"P1-G1", "P1-G2", "P1-G3", "P1-G4", "P1-G5",
+	"P1-G6", "P1-G7", "P1-G8", "P1-G9",
 }

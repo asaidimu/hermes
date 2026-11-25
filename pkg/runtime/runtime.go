@@ -18,6 +18,7 @@ package runtime
 
 import (
 	internal "github.com/asaidimu/hermes/internal/runtime"
+	"github.com/asaidimu/hermes/pkg/actionlog"
 )
 
 // Core types (aliases over internal/runtime — see R.5).
@@ -67,4 +68,17 @@ func NewWorkflowRuntime(opts Options) *WorkflowRuntime {
 // NewManualEventSource creates a ManualEventSource.
 func NewManualEventSource() *ManualEventSource {
 	return internal.NewManualEventSource()
+}
+
+// Effect-safety surface (spec Phase 1/3): trigger idempotency claims and
+// the operator/reconciliation actions.
+type (
+	// DedupeStore records durable trigger-dedupe claims (P1-G9).
+	DedupeStore = internal.DedupeStore
+)
+
+// NewLogDedupe builds a DedupeStore over the given action log: claims are
+// log entries, so they survive restarts.
+func NewLogDedupe(log actionlog.Store) DedupeStore {
+	return internal.NewLogDedupe(log)
 }

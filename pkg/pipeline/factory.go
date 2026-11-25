@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/asaidimu/hermes/pkg/actionlog"
 	"github.com/asaidimu/hermes/pkg/core"
@@ -179,8 +180,10 @@ func (f *PipelineFactory) Resume(ctx context.Context, runID string, st store.Sto
 		}
 		if addr.Stage == "" {
 			// Run already completed during replay — nothing to resume.
-			return nil, core.NewSystemError(core.ErrCodeNotFound,
-				"run "+runID+" already completed (no resume needed)")
+			// The sentinel lets recovery callers finalize the run (write
+			// the terminal facts the crash may have eaten) instead of
+			// failing it (spec P1-G6: no run is lost).
+			return nil, fmt.Errorf("%w: run %s", ErrRunAlreadyCompleted, runID)
 		}
 		// Use the rebuilt store and resume address. Copy existing state
 		// from the original store (which may have additional fields

@@ -78,6 +78,9 @@ type FakeProvider struct {
 	script []ScriptedResponse
 	// effects holds one record per ACCEPTED effect, keyed by idempotency key.
 	effects map[string]*EffectRecord
+	// attempts counts EVERY delivery attempt per key, accepted or not —
+	// "all attempts sent the same key" assertions read this.
+	attempts map[string]int
 	// callOrder records the keys of accepted (non-deduped) calls in order.
 	callOrder []string
 
@@ -98,8 +101,9 @@ type FakeProvider struct {
 // NewFakeProvider returns a provider consuming the given script.
 func NewFakeProvider(script ...ScriptedResponse) *FakeProvider {
 	return &FakeProvider{
-		script:  append([]ScriptedResponse(nil), script...),
-		effects: make(map[string]*EffectRecord),
+		script:   append([]ScriptedResponse(nil), script...),
+		effects:  make(map[string]*EffectRecord),
+		attempts: make(map[string]int),
 	}
 }
 
@@ -117,6 +121,7 @@ func (p *FakeProvider) now() time.Time {
 // recorded before the caller observes the outcome.
 func (p *FakeProvider) Call(ctx context.Context, key string, payload any) (any, error) {
 	p.mu.Lock()
+	p.attempts[key]++
 	if rec, ok := p.effects[key]; ok {
 		rec.Calls++
 		p.mu.Unlock()
@@ -212,14 +217,12 @@ func (p *FakeProvider) EffectCount(key string) int {
 	return 0
 }
 
-// CallsFor returns the number of delivery attempts seen for key.
+// CallsFor returns the number of delivery attempts seen for key (every
+// attempt, accepted or not).
 func (p *FakeProvider) CallsFor(key string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if rec, ok := p.effects[key]; ok {
-		return rec.Calls
-	}
-	return 0
+	return p.attempts[key]
 }
 
 // TotalEffects returns the count of distinct accepted keys.

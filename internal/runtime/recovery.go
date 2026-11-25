@@ -26,6 +26,7 @@ import (
 	"context"
 	"encoding/json"
 	"sort"
+	"strings"
 
 	"github.com/asaidimu/hermes/pkg/actionlog"
 	"github.com/asaidimu/hermes/pkg/core"
@@ -274,6 +275,11 @@ func (rt *WorkflowRuntime) Recover(ctx context.Context) {
 	terminal, inFlight := 0, 0
 	intentReader, canReadIntents := rt.actionLog.(actionlog.IntentReader)
 	for _, runID := range runIDs {
+		// The dedupe store's pseudo-runs (P1-G9 claims) are records, not
+		// runs: never classified, never resumed.
+		if strings.HasPrefix(runID, "dedupe:") {
+			continue
+		}
 		// Idempotency: a run this runtime already knows about (live,
 		// paused, or previously recovered) is not reclassified.
 		rt.mu.Lock()
