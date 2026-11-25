@@ -385,3 +385,26 @@ pipelines/
     ├── timeline_test.go
     └── frontend_api_test.go   # End-to-end HTTP parity tests
 ```
+
+## Effect-safety invariants (spec Phase 0–4 subset)
+
+The engine now enforces, and the gate suite (`tests/gates`) pins:
+
+1. **Intent before effect** — every effectful step appends a `step_intent`
+   (carrying its deterministic idempotency key) before its action runs;
+   under the fail-closed log policy a failed intent append aborts the
+   step with the effect never performed.
+2. **At-most-once per key** — keys are `f(run, pipeline, stage, step,
+   visit)`; retries share one key, loop iterations get fresh visits, and
+   a recorded outcome is injected rather than re-executed.
+3. **Unknown ≠ failure** — ambiguous outcomes park the run as
+   `needs-reconciliation`; only transient errors are retried.
+4. **The log is authoritative** — outcomes, branches (pause reasons),
+   operator actions, and backoff next-attempt times are durable entries;
+   the SHA-256 chain (with milestone anchors) makes tampering detectable
+   down to the first bad sequence number.
+5. **Numeric fidelity** — int64 and decimal strings survive state, log
+   deltas and replay exactly; integer arithmetic is exact or fails with
+   a typed overflow error.
+6. **Domain neutrality** — core packages carry no domain vocabulary; a
+   denylist test enforces it (X-G7).

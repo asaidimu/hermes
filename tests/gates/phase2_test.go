@@ -192,7 +192,7 @@ func TestGate_P2_G2_PauseTimeoutReconciles(t *testing.T) {
 		require.Equal(t, "succeeded", res.Status, "the status query resumed the run: %v", res.Error)
 		require.Equal(t, true, res.FinalState["branchA"], "a success result takes the onResume branch")
 		require.Nil(t, res.FinalState["branchB"])
-		require.GreaterOrEqual(t, gateProvider.QueryCount, 1, "the timeout ran the status query")
+		require.GreaterOrEqual(t, gateProvider.QueryCountSnapshot(), 1, "the timeout ran the status query")
 	})
 
 	t.Run("a still-unknown result keeps the run parked", func(t *testing.T) {
@@ -225,12 +225,12 @@ func TestGate_P2_G2_PauseTimeoutReconciles(t *testing.T) {
 			if meta != nil && string(meta.Status) != "paused" {
 				t.Fatalf("the run must stay parked on an unknown result, got %q", meta.Status)
 			}
-			if gateProvider.QueryCount >= 1 {
+			if gateProvider.QueryCountSnapshot() >= 1 {
 				break
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
-		require.GreaterOrEqual(t, gateProvider.QueryCount, 1, "the timeout ran the status query")
+		require.GreaterOrEqual(t, gateProvider.QueryCountSnapshot(), 1, "the timeout ran the status query")
 		select {
 		case res := <-done:
 			t.Fatalf("the run must not complete on an unknown result, got %s", res.Status)

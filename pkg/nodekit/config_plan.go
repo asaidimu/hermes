@@ -8,7 +8,7 @@ import (
 // nodeConfigPlan is the compile-time form of a node's config pipeline
 // (plan P4.3, H4 + §G-config): the schema compiles ONCE at
 // BuildStep/BuildRouter time instead of on every step attempt and
-// router eval, and configs without interpolation tokens are coerced
+// router eval, and configs without interpolation placeholders are coerced
 // once at build time — per-attempt work for a static config shrinks to
 // a defensive copy.
 //
@@ -72,7 +72,7 @@ func (p *nodeConfigPlan) config(state, resources, results map[string]any) (map[s
 }
 
 // containsInterpolation reports whether any string anywhere in obj
-// carries an interpolation token — the exact predicate Interpolate
+// carries an interpolation placeholder — the exact predicate Interpolate
 // itself uses to decide per-string.
 func containsInterpolation(obj any) bool {
 	switch v := obj.(type) {

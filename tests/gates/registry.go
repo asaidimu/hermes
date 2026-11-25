@@ -16,4 +16,8 @@ var gateRegistry = []string{
 	"P2-G1", "P2-G2", "P2-G3", "P2-G4",
 	// Phase 3
 	"P3-G1", "P3-G2", "P3-G3", "P3-G4", "P3-G6", "P3-G7",
+	// Phase 4
+	"P4-G2", "P4-G3",
+	// Cross-cutting
+	"X-G4", "X-G6", "X-G7",
 }

@@ -187,3 +187,32 @@ They never surface through `All`/`Count`/`Runs`, and
 4. **The layer map is enforced** by `tests/layering_test.go` — the
    runtime sits on top and imports nothing but the layers it declares in
    `internal/runtime/doc.go`.
+
+## Effect-safety recovery states (spec Phase 1–3)
+
+Beside `complete`, `failed`, `paused` and `recording`, a recovered run can
+now settle in:
+
+- **`needs-reconciliation`** — the run holds an OPEN intent: an effect was
+  dispatched (or attempted) whose outcome is unknown (a crash between the
+  `step_intent` and `step_outcome` bracket, an ambiguous provider error,
+  or a failed outcome append under the fail-closed log policy). Recovery
+  never auto-resumes these runs; `ReconcileRun` drives them through the
+  owning node's reconciler. Unknown answers re-query on the full-jitter
+  backoff schedule whose next-attempt times persist as
+  `reconcile_retry` entries (a restart re-arms from the recorded time).
+- **`needs-attention`** — the re-query attempt cap is exhausted; an
+  operator decides (`RetryRun`, `AbandonRun`, `ForceFailRun` — force-fail
+  on an open intent requires the explicit unknown-outcome acknowledgement).
+- **`expired`** — the run passed its deadline: it is not resumed, and no
+  effect is performed after it.
+
+In-flight runs WITHOUT open intents auto-resume at registration under a
+new rerun index (the replayer derives the address from stage
+boundaries); a replay that reaches the run's full final state writes the
+terminal facts directly (the `already-completed` finalize path — no run
+is left `recording` forever).
+
+The durable inbound inbox (`Options.Inbox`) drains at registration:
+events persisted-but-never-dispatched are delivered then, exactly once,
+deduped by provider ID.

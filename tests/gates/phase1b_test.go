@@ -267,12 +267,12 @@ func TestGate_P1_G8_ReconcilerContract(t *testing.T) {
 		rt, runID := parkRun(t)
 		defer rt.Shutdown(context.Background())
 		defer setProvider(nil)
-		queriesBefore := gateProvider.QueryCount
+		queriesBefore := gateProvider.QueryCountSnapshot()
 
 		res := rt.ReconcileRun(context.Background(), runID)
 		require.Equal(t, "succeeded", res.Status, "the reconciled run continues to completion: %v", res.Error)
 		require.Equal(t, true, res.FinalState["afterDone"])
-		require.Greater(t, gateProvider.QueryCount, queriesBefore, "the status endpoint was queried")
+		require.Greater(t, gateProvider.QueryCountSnapshot(), queriesBefore, "the status endpoint was queried")
 		for _, key := range gateProvider.Keys() {
 			require.Equal(t, 1, gateProvider.CallsFor(key), "zero further provider effect calls (P1-G8)")
 			require.Equal(t, 1, gateProvider.EffectCount(key))
@@ -304,11 +304,11 @@ func TestGate_P1_G8_ReconcilerContract(t *testing.T) {
 		gateProvider.StatusScript = func(key string) (fixtures.StatusResult, bool) {
 			return fixtures.StatusResult{State: "unknown"}, true
 		}
-		queriesBefore := gateProvider.QueryCount
+		queriesBefore := gateProvider.QueryCountSnapshot()
 
 		res := rt.ReconcileRun(context.Background(), runID)
 		require.Equal(t, pipeline.StatusNeedsReconciliation, res.Status, "Unknown parks (P3-G3 owns the backoff)")
-		require.Greater(t, gateProvider.QueryCount, queriesBefore, "the reconciler re-queried the provider")
+		require.Greater(t, gateProvider.QueryCountSnapshot(), queriesBefore, "the reconciler re-queried the provider")
 		// Still parked, still one accepted effect, never re-sent.
 		intents, parked := rt.NeedsReconciliationRun(runID)
 		require.True(t, parked, "the run stays parked")

@@ -219,8 +219,11 @@ func main() {
 | `trigger` | executable | Entry point; seeds `initialState` and fires on trigger events |
 | `arithmetic` | executable | Numeric operations on state values |
 | `code` | executable | Sandboxed JavaScript transformation of workflow state (goja VM) |
-| `http` | executable | Outbound HTTP request (method, url, headers, params, body, timeout) |
-| `gemini` | executable | Structured prompt execution against Google Gemini models |
+| `http` | executable | Outbound HTTP request (method, url, headers, params, body, timeout) — effect class `Reconcilable`, intent-bracketed with an idempotency key |
+| `fork` | executable | Splits execution into parallel branches that converge at a Join; per-node `failurePolicy` (failFast default / collect / bestEffort) decides what a failed branch does |
+| `join` | executable | Convergence point for fork branches |
+| `distribute` | executable | Concurrent per-item fan-out over an array; the same `failurePolicy` governs failing items |
+| `pipeline-ref` | executable | Runs a referenced pipeline inline as a sub-pipeline |
 | `query` | executable | **Experimental — not yet implemented.** Compiles are rejected; executes queries against a connected service resource once implemented |
 | `transformer` | executable | Declarative state transformations |
 | `if` | executable | Conditional branch routed by handle |

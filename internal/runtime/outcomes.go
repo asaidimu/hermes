@@ -365,7 +365,7 @@ const defaultStoreGrace = 10 * time.Minute
 //
 // Paused and in-flight runs are never touched. Shutdown stops the janitor.
 func (rt *WorkflowRuntime) startHistoryJanitor() {
-	// Tick fast enough for a 10-minute default grace to feel prompt, slow
+	// Tick fast enough for a 10-minute default grace to feel responsive, slow
 	// enough to be invisible; a configured TTL always gets a proportional
 	// interval.
 	interval := rt.runHistoryTTL / 10

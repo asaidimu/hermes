@@ -186,7 +186,7 @@ type InterpolationContext struct {
 	Results   map[string]any
 }
 
-// InterpolateString port of utils interpolateString: replaces {{ path }} tokens
+// InterpolateString port of utils interpolateString: replaces {{ path }} placeholders
 // with values from state/results/resources. "$res.x" reads resources, "$results.x"
 // reads results, "$.x" / "$x" / "x" read state. Missing paths are an error, and
 // object values serialize as pretty JSON.

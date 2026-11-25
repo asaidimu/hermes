@@ -239,6 +239,14 @@ func (p *FakeProvider) Keys() []string {
 	return append([]string(nil), p.callOrder...)
 }
 
+// QueryCountSnapshot returns the number of status queries served
+// (lock-synchronized: safe to read while reconcilers run).
+func (p *FakeProvider) QueryCountSnapshot() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.QueryCount
+}
+
 // Record returns a copy of the effect record for key.
 func (p *FakeProvider) Record(key string) (EffectRecord, bool) {
 	p.mu.Lock()
