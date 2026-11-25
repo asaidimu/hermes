@@ -83,7 +83,7 @@ func (e errString) Error() string { return string(e) }
 // shape that walks through every crash point.
 func crashEffectWorkflow() *pipeline.Workflow {
 	effectDef, _ := nodekit.Get("fx-effect")
-	return fixtures.BuildSimpleWorkflow("wf-p1g6", "trigger:manual:Run", []pipeline.Stage{
+	stages := []pipeline.Stage{
 		{
 			ID: "stage:fx", Label: "Fx",
 			Steps: map[string]pipeline.Step{"fx-1": nodekit.BuildStep("fx-1", effectDef, map[string]any{}, nil)},
@@ -99,7 +99,23 @@ func crashEffectWorkflow() *pipeline.Workflow {
 				},
 			},
 		},
+	}
+	// P3-G1 needs forward effect work left after the crash point: a third
+	// stage performs a second effect (the crash matrix stages stay as the
+	// first two — the CP gates' counts assume one effect).
+	return fixtures.BuildSimpleWorkflow("wf-p1g6", "trigger:manual:Run", stages)
+}
+
+// crashEffectForwardWorkflow adds a SECOND effect stage: crashing before
+// it leaves forward work for the recovery (a new rerun index).
+func crashEffectForwardWorkflow() *pipeline.Workflow {
+	effectDef, _ := nodekit.Get("fx-effect")
+	wf := crashEffectWorkflow()
+	stages := append(wf.Pipelines["trigger:manual:Run"].Stages, pipeline.Stage{
+		ID: "stage:fx2", Label: "Fx2",
+		Steps: map[string]pipeline.Step{"fx-2": nodekit.BuildStep("fx-2", effectDef, map[string]any{}, nil)},
 	})
+	return fixtures.BuildSimpleWorkflow("wf-p3g1", "trigger:manual:Run", stages)
 }
 
 func TestGate_P1_G6_CrashPointMatrix(t *testing.T) {

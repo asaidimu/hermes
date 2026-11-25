@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/asaidimu/hermes/pkg/actionlog"
+	"github.com/asaidimu/hermes/pkg/backoff"
 	"github.com/asaidimu/hermes/pkg/core"
 	"github.com/asaidimu/hermes/pkg/events"
 	"github.com/asaidimu/hermes/pkg/nodekit"
@@ -520,9 +521,12 @@ func (rt *WorkflowRuntime) ReconcileRun(ctx context.Context, runID string) RunRe
 					Error: core.NewSystemError(core.ErrCodeLogWriteFailed, "reconciled failure could not be recorded").WithCause(err)}
 			}
 		default:
-			// Unknown: the run stays parked (INV-3); P3-G3 re-queries on
-			// backoff.
+			// Unknown: the run stays parked (INV-3); the backoff policy
+			// (P3-G3) re-queries on a jittered, persisted schedule.
 			rt.setRunStatus(runID, pipeline.StatusNeedsReconciliation)
+			if rt.reconcileBackoffPolicy != (backoff.Policy{}) {
+				rt.scheduleReconcileRetry(runID, rt.reconcileAttemptCount(runID))
+			}
 			return RunResult{RunID: runID, WorkflowID: pr.workflowID, Status: pipeline.StatusNeedsReconciliation,
 				Error: core.NewSystemError(core.ErrCodeNeedsReconciliation,
 					"reconciler cannot determine outcome for key "+intent.IdempotencyKey+" yet; run stays parked")}
@@ -533,6 +537,32 @@ func (rt *WorkflowRuntime) ReconcileRun(ctx context.Context, runID string) RunRe
 	delete(rt.needsRecon, runID)
 	rt.mu.Unlock()
 	return rt.reexecuteRun(record, runID, pr.triggerID, pr.pipelineID)
+}
+
+// reconcileAttemptCount counts the run's persisted retry schedule
+// entries — the attempt index for the backoff policy.
+func (rt *WorkflowRuntime) reconcileAttemptCount(runID string) int {
+	if rt.actionLog == nil {
+		return 0
+	}
+	ctx := context.Background()
+	latest, err := rt.actionLog.LatestRerunIndex(ctx, runID)
+	if err != nil || latest < 0 {
+		return 0
+	}
+	count := 0
+	for idx := 0; idx <= latest; idx++ {
+		entries, err := rt.actionLog.All(ctx, runID, idx)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.Kind == actionlog.KindReconcileRetry {
+				count++
+			}
+		}
+	}
+	return count
 }
 
 // intentNodeKind extracts the node kind a step_intent entry recorded.

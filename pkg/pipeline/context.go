@@ -65,6 +65,10 @@ type RunContextImpl struct {
 	// feeding idempotency keys. Nil: legacy behaviour.
 	controls *StepControls
 
+	// deadline (spec P3-G7): zero = none. Past it the run stops at the
+	// next stage boundary as expired — no effect after the deadline.
+	deadline time.Time
+
 	// visits (spec P1-G3): completed-visit count per (pipelineID, stageID),
 	// seeded lazily from the log's stage_completed entries (the log is the
 	// authority — a restart or re-execution of a run reconstructs the same
@@ -296,6 +300,24 @@ func (r *RunContextImpl) Run(ctx context.Context) (PipelineRunResult, error) {
 	}
 
 	for currentIdx < len(r.definition.Stages) {
+		// P3-G7: the deadline stops the run at the NEXT stage boundary —
+		// nothing after it executes, no effect is performed.
+		if !r.deadline.IsZero() && time.Now().After(r.deadline) {
+			errDeadline := core.NewSystemError(core.ErrCodeTimeout, "run passed its deadline — expired")
+			r.appendLog(ctx, actionlog.Entry{
+				RunID: r.runID,
+				Kind:  actionlog.KindPipelineFailed,
+				Type:  "pipeline:failure",
+				Error: "run passed its deadline — expired",
+			})
+			return PipelineRunResult{
+				Status:     StatusExpired,
+				RunID:      r.runID,
+				PipelineID: r.definition.ID,
+				FinalState: stateSnapshot(r.store),
+				Error:      errDeadline,
+			}, errDeadline
+		}
 		r.mu.RLock()
 		aborted := r.aborted
 		abortErr := r.abortErr

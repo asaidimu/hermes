@@ -93,6 +93,21 @@ func (rt *WorkflowRuntime) Resume(runID string, payload map[string]any) RunResul
 		defer release()
 	}
 
+	// P3-G7: a run past its deadline is not resumed — it becomes
+	// expired and no effect is performed after the deadline.
+	if err := rt.checkRunDeadline(runID, ckpt); err != nil {
+		rt.setRunStatus(runID, "expired")
+		return RunResult{
+			RunID:      runID,
+			WorkflowID: paused.workflowID,
+			TriggerID:  paused.triggerID,
+			PipelineID: paused.pipelineID,
+			OK:         false,
+			Status:     pipeline.StatusExpired,
+			Error:      err,
+		}
+	}
+
 	// P0-G3: the resume reason (event / timeout / cron) selects the
 	// branch. The watch timeout folds __resume_reason__ into the payload;
 	// the cron arm sets it on the checkpoint. With it, a

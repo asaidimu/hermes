@@ -369,6 +369,10 @@ func (rt *WorkflowRuntime) Recover(ctx context.Context) {
 			"needsReconciliation", len(recons), "inFlight", inFlight)
 	}
 
+	// P3-G3: persisted retry schedules re-arm from their recorded
+	// next-attempt times — a restart never resets or skips the wait.
+	rt.rearmReconcileRetries(ctx)
+
 	// (The inbox drain runs at Register — see register.go — where the
 	// workflow's triggers are subscribed.)
 }

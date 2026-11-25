@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/asaidimu/hermes/pkg/actionlog"
 	"github.com/asaidimu/hermes/pkg/core"
@@ -61,6 +62,11 @@ type FactoryOptions struct {
 	// CrashHook (spec P1-G6) is invoked at the six crash points; test
 	// infrastructure only, nil in production.
 	CrashHook func(point string)
+	// Deadline (spec P3-G7): the run's deadline. The run loop stops at
+	// the next stage boundary once it passes (status expired, no effect
+	// after the deadline); checkpoints persist it so a paused run past
+	// its deadline is never resumed.
+	Deadline time.Time
 }
 
 // RebuildFunc performs event-sourced recovery: it receives the run's root
@@ -137,6 +143,7 @@ func (f *PipelineFactory) wireRunContext(rc *RunContextImpl) {
 		CrashHook:  f.options.CrashHook,
 		Visit:      func(pipelineID, stageID string) int { return rc.visitCount(pipelineID, stageID) },
 	}
+	rc.deadline = f.options.Deadline
 }
 
 // PrepareWithEntry builds a RunContext starting execution at a specific entry address.

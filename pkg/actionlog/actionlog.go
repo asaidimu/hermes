@@ -83,6 +83,11 @@ const (
 	// reserved "inbox:events" pseudo-run.
 	KindInboxEvent     EntryKind = "inbox_event"
 	KindInboxProcessed EntryKind = "inbox_processed"
+
+	// Reconciliation backoff (spec P3-G3): the persisted next-attempt
+	// time for a parked run's re-query — a restart re-arms from it,
+	// never resetting or skipping the wait.
+	KindReconcileRetry EntryKind = "reconcile_retry"
 )
 
 // Entry is a durable fact in the action log. Records every significant

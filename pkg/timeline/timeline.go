@@ -43,6 +43,12 @@ const (
 	// StatusNeedsReconciliation (spec P1): an effect outcome is unknown;
 	// the run parks until the reconciler answers.
 	StatusNeedsReconciliation RunTimelineStatus = "needs-reconciliation"
+	// StatusNeedsAttention (spec P3-G3): attempts exhausted — an
+	// operator decides.
+	StatusNeedsAttention RunTimelineStatus = "needs-attention"
+	// StatusExpired (spec P3-G7): the run passed its deadline; it is not
+	// resumed and performs no further effects.
+	StatusExpired RunTimelineStatus = "expired"
 )
 
 // RunTimelineMeta describes a run for history queries.

@@ -32,8 +32,11 @@ package runtime
 
 import (
 	"context"
+	"math/rand"
 	"sync"
 	"time"
+
+	"github.com/asaidimu/hermes/pkg/backoff"
 
 	"github.com/asaidimu/hermes/pkg/actionlog"
 	"github.com/asaidimu/hermes/pkg/events"
@@ -198,6 +201,20 @@ type Options struct {
 	// acknowledgement; pending events drain at startup. Nil: no inbox
 	// (the host dispatches on the bus directly).
 	Inbox InboxStore
+	// ReconcileBackoff (spec P3-G3) governs re-queries of runs parked
+	// with unknown outcomes: full jitter over Base*2^n capped at Cap,
+	// MaxAttempts before the run parks as needs-attention. Zero: no
+	// automatic re-query.
+	ReconcileBackoff backoff.Policy
+	// Clock (spec P3-G3/P3-G7) is the time source (nil: time.Now) —
+	// injectable for deterministic tests.
+	Clock func() time.Time
+	// After (spec P3-G3) schedules delayed work (nil: time.AfterFunc).
+	// Tests may replace it to fire waits synchronously.
+	After func(d time.Duration, f func())
+	// RunDeadline (spec P3-G7): every run this runtime starts gets this
+	// deadline (measured from run start). Zero: no deadline.
+	RunDeadline time.Duration
 }
 
 // Mode mirrors the TS WorkflowExecutionMode. It controls per-workflow run
@@ -351,6 +368,15 @@ type WorkflowRuntime struct {
 	dedupeWindow  time.Duration
 	// inbox (spec P2-G1) mirrors Options.Inbox.
 	inbox InboxStore
+	// Phase 3 surfaces (spec): backoff policy, clock, scheduler hook,
+	// run deadline.
+	reconcileBackoffPolicy backoff.Policy
+	clockFn                func() time.Time
+	after                  func(time.Duration, func())
+	runDeadline            time.Duration
+	// reconRNG seeds the backoff jitter (deterministic under
+	// Options.Clock-driven tests; seeded once per runtime).
+	reconRNG *rand.Rand
 }
 
 // pausedRun tracks a pipeline that is paused waiting for specific event(s).
@@ -445,40 +471,48 @@ func (g *executionGate) tryAcquire() (bool, func()) {
 // AbortRun. When Options.EventSource is nil, a ManualEventSource is used.
 func NewWorkflowRuntime(opts Options) *WorkflowRuntime {
 	rt := &WorkflowRuntime{
-		logger:               opts.Logger,
-		env:                  opts.Env,
-		secretGet:            opts.SecretGet,
-		secretHas:            opts.SecretHas,
-		storeFactory:         opts.StoreFactory,
-		actionLog:            opts.ActionLog,
-		workflows:            make(map[string]*workflowRecord),
-		index:                make(map[string][]*routeEntry),
-		subs:                 make(map[string]*busRef),
-		outcomes:             make(map[string]RunResult),
-		active:               make(map[string]*pipeline.RunContextImpl),
-		stores:               make(map[string]store.Store),
-		paused:               make(map[string]*pausedRun),
-		pausedByEvent:        make(map[string]map[string]*pausedRun),
-		runMetas:             make(map[string]*timeline.RunTimelineMeta),
-		pendingPauses:        make(map[string]*pendingPause),
-		needsRecon:           make(map[string]*parkedRecon),
-		pendingRecons:        make(map[string]*pendingRecon),
-		pendingResumes:       make(map[string]*pendingResume),
-		runHistoryTTL:        opts.RunHistoryTTL,
-		startedAt:            time.Now(),
-		disableFoldSnapshots: opts.DisableFoldSnapshots,
-		storeGrace:           opts.StoreGrace,
-		maxLogAge:            opts.MaxLogAge,
-		maxStateBytes:        opts.MaxStateBytes,
-		maxActiveRuns:        opts.MaxActiveRuns,
-		eventTTL:             opts.EventTTL,
-		runGate:              newRunGate(opts.MaxActiveRuns),
-		logPolicy:            pipeline.NormalizeLogPolicy(opts.LogFailurePolicy),
-		classifier:           opts.ErrorClassifier,
-		crashHook:            opts.CrashHook,
-		triggerDedupe:        opts.TriggerDedupe,
-		dedupeWindow:         opts.TriggerDedupeWindow,
-		inbox:                opts.Inbox,
+		logger:                 opts.Logger,
+		env:                    opts.Env,
+		secretGet:              opts.SecretGet,
+		secretHas:              opts.SecretHas,
+		storeFactory:           opts.StoreFactory,
+		actionLog:              opts.ActionLog,
+		workflows:              make(map[string]*workflowRecord),
+		index:                  make(map[string][]*routeEntry),
+		subs:                   make(map[string]*busRef),
+		outcomes:               make(map[string]RunResult),
+		active:                 make(map[string]*pipeline.RunContextImpl),
+		stores:                 make(map[string]store.Store),
+		paused:                 make(map[string]*pausedRun),
+		pausedByEvent:          make(map[string]map[string]*pausedRun),
+		runMetas:               make(map[string]*timeline.RunTimelineMeta),
+		pendingPauses:          make(map[string]*pendingPause),
+		needsRecon:             make(map[string]*parkedRecon),
+		pendingRecons:          make(map[string]*pendingRecon),
+		pendingResumes:         make(map[string]*pendingResume),
+		runHistoryTTL:          opts.RunHistoryTTL,
+		startedAt:              time.Now(),
+		disableFoldSnapshots:   opts.DisableFoldSnapshots,
+		storeGrace:             opts.StoreGrace,
+		maxLogAge:              opts.MaxLogAge,
+		maxStateBytes:          opts.MaxStateBytes,
+		maxActiveRuns:          opts.MaxActiveRuns,
+		eventTTL:               opts.EventTTL,
+		runGate:                newRunGate(opts.MaxActiveRuns),
+		logPolicy:              pipeline.NormalizeLogPolicy(opts.LogFailurePolicy),
+		classifier:             opts.ErrorClassifier,
+		crashHook:              opts.CrashHook,
+		triggerDedupe:          opts.TriggerDedupe,
+		dedupeWindow:           opts.TriggerDedupeWindow,
+		inbox:                  opts.Inbox,
+		reconcileBackoffPolicy: opts.ReconcileBackoff,
+		clockFn:                opts.Clock,
+		after:                  opts.After,
+		runDeadline:            opts.RunDeadline,
+		reconRNG:               rand.New(rand.NewSource(time.Now().UnixNano())),
+	}
+	if rt.clockFn == nil {
+		rt.clockFn = time.Now
 	}
 	// Strict profile (spec §2): a durability level. It defaults the log
 	// policy to fail-closed and the drift policy to require-same — a

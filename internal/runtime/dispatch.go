@@ -481,6 +481,11 @@ func (rt *WorkflowRuntime) executePipeline(record *workflowRecord, triggerID str
 	// the run that produced each event.
 	bus := rt.bus.Scope(events.EventPath{}.Append("pipeline", runID, def.Label))
 
+	// P3-G7: the run's deadline (measured from start); zero = none.
+	var deadline time.Time
+	if rt.runDeadline > 0 {
+		deadline = rt.clockFn().Add(rt.runDeadline)
+	}
 	factory := pipeline.NewFactory(def, pipeline.FactoryOptions{
 		Logger:       rt.logger,
 		ActionLog:    rt.actionLog,
@@ -491,6 +496,7 @@ func (rt *WorkflowRuntime) executePipeline(record *workflowRecord, triggerID str
 		LogPolicy:    rt.logPolicy,
 		Classifier:   rt.classifier,
 		CrashHook:    rt.crashHook,
+		Deadline:     deadline,
 	})
 	runCtx := factory.Prepare(runID, st, bus)
 
@@ -626,6 +632,10 @@ func (rt *WorkflowRuntime) executePipeline(record *workflowRecord, triggerID str
 			// The run is parked, not failed (P1-G1/P1-G5): spawnRun's
 			// bookkeeping handles the parking.
 			result.Status = pipeline.StatusNeedsReconciliation
+		}
+		if res.Status == pipeline.StatusExpired {
+			// The deadline passed (P3-G7): expired, not failed.
+			result.Status = pipeline.StatusExpired
 		}
 		result.Error = runErr
 	} else {

@@ -4,6 +4,7 @@ package runtime
 
 import (
 	"context"
+	"github.com/asaidimu/hermes/pkg/pipeline"
 	"github.com/asaidimu/hermes/pkg/store"
 	"time"
 
@@ -297,6 +298,12 @@ func (rt *WorkflowRuntime) setRunStatus(runID, status string) {
 		s = timeline.StatusFailed
 	case "paused":
 		s = timeline.StatusPaused
+	case pipeline.StatusNeedsReconciliation:
+		s = timeline.StatusNeedsReconciliation
+	case pipeline.StatusNeedsAttention:
+		s = timeline.StatusNeedsAttention
+	case pipeline.StatusExpired:
+		s = timeline.StatusExpired
 	default:
 		return
 	}

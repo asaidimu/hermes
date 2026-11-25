@@ -54,6 +54,9 @@ type PipelineCheckpoint struct {
 	// CronOutcome (spec P0-G3): the branch a cron auto-resume follows
 	// ("onResume" default, or "onTimeout").
 	CronOutcome string `json:"cronOutcome,omitempty"`
+	// Deadline (spec P3-G7): the run's deadline (unix millis, 0: none).
+	// A pause past its deadline is not resumed: the run becomes expired.
+	Deadline int64 `json:"deadline,omitempty"`
 }
 
 // WriteCheckpoint saves a checkpoint into the state map under PipelineDataKey.
