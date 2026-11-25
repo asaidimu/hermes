@@ -77,6 +77,12 @@ const (
 	// Operator actions (spec P3-G6): retry / abandon / force-fail with
 	// actor and reason, recorded in the log.
 	KindOperatorAction EntryKind = "operator_action"
+
+	// Durable inbox (spec P2-G1): an inbound event persisted BEFORE it is
+	// acknowledged, and its processed marker. Entries live on the
+	// reserved "inbox:events" pseudo-run.
+	KindInboxEvent     EntryKind = "inbox_event"
+	KindInboxProcessed EntryKind = "inbox_processed"
 )
 
 // Entry is a durable fact in the action log. Records every significant

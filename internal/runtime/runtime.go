@@ -194,6 +194,10 @@ type Options struct {
 	// TriggerDedupeWindow (spec P1-G9) bounds how long a claim suppresses
 	// duplicate triggers. Zero: claims never expire.
 	TriggerDedupeWindow time.Duration
+	// Inbox (spec P2-G1) persists inbound events ahead of
+	// acknowledgement; pending events drain at startup. Nil: no inbox
+	// (the host dispatches on the bus directly).
+	Inbox InboxStore
 }
 
 // Mode mirrors the TS WorkflowExecutionMode. It controls per-workflow run
@@ -345,6 +349,8 @@ type WorkflowRuntime struct {
 	// triggerDedupe + dedupeWindow mirror Options.TriggerDedupe.
 	triggerDedupe DedupeStore
 	dedupeWindow  time.Duration
+	// inbox (spec P2-G1) mirrors Options.Inbox.
+	inbox InboxStore
 }
 
 // pausedRun tracks a pipeline that is paused waiting for specific event(s).
@@ -472,6 +478,7 @@ func NewWorkflowRuntime(opts Options) *WorkflowRuntime {
 		crashHook:            opts.CrashHook,
 		triggerDedupe:        opts.TriggerDedupe,
 		dedupeWindow:         opts.TriggerDedupeWindow,
+		inbox:                opts.Inbox,
 	}
 	// Strict profile (spec §2): a durability level. It defaults the log
 	// policy to fail-closed and the drift policy to require-same — a
@@ -479,9 +486,6 @@ func NewWorkflowRuntime(opts Options) *WorkflowRuntime {
 	if opts.StrictProfile {
 		if pipeline.NormalizeLogPolicy(opts.LogFailurePolicy) == pipeline.LogPolicyWarn && opts.LogFailurePolicy == "" {
 			rt.logPolicy = pipeline.LogPolicyFailClosed
-		}
-		if opts.DefinitionPolicy == "" {
-			rt.definitionPolicy = "require-same"
 		}
 	}
 	rt.startHistoryJanitor()
@@ -510,6 +514,12 @@ func NewWorkflowRuntime(opts Options) *WorkflowRuntime {
 	default:
 		rt.definitionPolicy = "warn"
 		rt.logger.Warnf("unknown Options.DefinitionPolicy %q — using \"warn\"", opts.DefinitionPolicy)
+	}
+	// Strict profile (spec §2, P2-G4): the durability level defaults the
+	// drift policy to require-same — applied AFTER normalization so a
+	// caller that set the policy explicitly keeps its choice.
+	if opts.StrictProfile && opts.DefinitionPolicy == "" {
+		rt.definitionPolicy = "require-same"
 	}
 	rt.bus = opts.Bus
 	if rt.bus == nil {

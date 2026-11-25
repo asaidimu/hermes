@@ -82,3 +82,16 @@ type (
 func NewLogDedupe(log actionlog.Store) DedupeStore {
 	return internal.NewLogDedupe(log)
 }
+
+// Durable inbound-event inbox (spec P2-G1).
+type (
+	// InboundEvent is one persisted inbound fact.
+	InboundEvent = internal.InboundEvent
+	// InboxStore persists inbound events ahead of acknowledgement.
+	InboxStore = internal.InboxStore
+)
+
+// NewLogInbox builds an InboxStore over the given action log.
+func NewLogInbox(log actionlog.Store) InboxStore {
+	return internal.NewLogInbox(log)
+}

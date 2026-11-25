@@ -297,8 +297,8 @@ func TestReplayFold_MultiAttemptRebaseline(t *testing.T) {
 	require.Equal(t, StepAddress{}, addr, "stitched attempts → run completed, no re-pause")
 	var state map[string]any
 	require.NoError(t, st.Read(func(s map[string]any) error { state = store.DeepCopyMap(s); return nil }))
-	require.Equal(t, float64(1), state["a"])
-	require.Equal(t, float64(2), state["b"])
+	require.Equal(t, any(int64(1)), state["a"])
+	require.Equal(t, any(int64(2)), state["b"])
 }
 
 // TestStateAtParityWithRebuild pins that StateAt (debug projection) and
@@ -323,7 +323,7 @@ func TestStateAtParityWithRebuild(t *testing.T) {
 
 	state, err := f.rp.StateAt(context.Background(), charRunID, f.defID, StepAddress{Stage: "stage-2", Step: "s2"})
 	require.NoError(t, err)
-	require.Equal(t, float64(1), state["a"])
+	require.Equal(t, any(int64(1)), state["a"])
 	_, hasB := state["b"]
 	require.False(t, hasB, "state at s2 excludes s2's own (unrecorded) delta")
 }

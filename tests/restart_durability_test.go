@@ -180,8 +180,8 @@ func TestRestartDurabilityPausedRunResumesToTerminalState(t *testing.T) {
 	// Terminal state equals the uninterrupted run's domain keys: x came
 	// from the REBUILT store (the Replayer folded attempt 0's logged
 	// delta), y from the resumed segment.
-	require.Equal(t, float64(1), res.FinalState["x"], "pre-pause state must be rebuilt from the log")
-	require.Equal(t, float64(2), res.FinalState["y"])
+	require.Equal(t, any(int64(1)), res.FinalState["x"], "pre-pause state must be rebuilt from the log")
+	require.Equal(t, any(float64(2)), res.FinalState["y"])
 
 	// Rerun-index continuation: the resumed segment is attempt 1, one past
 	// the recovered attempt 0 (derived from the log — S.2).

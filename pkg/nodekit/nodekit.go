@@ -80,6 +80,11 @@ type NodeRunContext struct {
 	// external providers so the engine's at-most-once guarantee holds
 	// (INV-2). Empty for pure steps.
 	IdempotencyKey string
+	// Reconciler (spec P2-G2) exposes this node kind's status query to
+	// routers — e.g. a pause whose timeout should reconcile the awaited
+	// operation instead of failing blindly. Nil when the kind declares
+	// none.
+	Reconciler NodeReconciler
 }
 
 // NodeRunner executes step logic for an executable node.

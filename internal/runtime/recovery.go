@@ -275,9 +275,9 @@ func (rt *WorkflowRuntime) Recover(ctx context.Context) {
 	terminal, inFlight := 0, 0
 	intentReader, canReadIntents := rt.actionLog.(actionlog.IntentReader)
 	for _, runID := range runIDs {
-		// The dedupe store's pseudo-runs (P1-G9 claims) are records, not
-		// runs: never classified, never resumed.
-		if strings.HasPrefix(runID, "dedupe:") {
+		// The dedupe store's and inbox's pseudo-runs (P1-G9 claims, P2-G1
+		// events) are records, not runs: never classified, never resumed.
+		if strings.HasPrefix(runID, "dedupe:") || strings.HasPrefix(runID, InboxRunID) {
 			continue
 		}
 		// Idempotency: a run this runtime already knows about (live,
@@ -368,6 +368,9 @@ func (rt *WorkflowRuntime) Recover(ctx context.Context) {
 			"runs", len(runIDs), "terminal", terminal, "pendingPause", len(pending),
 			"needsReconciliation", len(recons), "inFlight", inFlight)
 	}
+
+	// (The inbox drain runs at Register — see register.go — where the
+	// workflow's triggers are subscribed.)
 }
 
 // bindPendingEffects completes the staged effect-safety recoveries for the

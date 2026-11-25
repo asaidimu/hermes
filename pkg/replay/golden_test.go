@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -109,7 +110,15 @@ func runGoldenVector(t *testing.T, dir string, name string) {
 	require.NoError(t, err, "reading vector %s", name)
 
 	var v goldenVector
-	require.NoError(t, json.Unmarshal(data, &v), "parsing vector %s", name)
+	// P2-G3: exact-integer decode — the vector FILES are unchanged; the
+	// loader now reads numbers with the same fidelity the fold produces
+	// (integers as int64), so integer state compares exactly.
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	require.NoError(t, dec.Decode(&v), "parsing vector %s", name)
+	for k, want := range v.ExpectedState {
+		v.ExpectedState[k] = pipeline.NormalizeJSONNumber(want)
+	}
 	require.Contains(t, []string{"baseline", "seq-fold"}, v.Semantics,
 		"vector %s must declare known semantics", name)
 

@@ -76,7 +76,17 @@ func fxEffectNode() nodekit.NodeDefinition {
 			if err != nil {
 				return nil, err
 			}
-			return store.SetValue("fx."+nCtx.NodeID, res), nil
+			// The key rides into state (FLAT keys — a pause's statusKey
+			// lookup reads them directly) so pause-style nodes can
+			// reference the awaited operation for a timeout status query
+			// (P2-G2).
+			node := nCtx.NodeID
+			key := nCtx.IdempotencyKey
+			return func(state map[string]any) error {
+				state["fx."+node] = res
+				state["fx.lastKey"] = key
+				return nil
+			}, nil
 		},
 		Reconcile: func(ctx context.Context, nCtx nodekit.NodeRunContext, intent nodekit.ReconcileIntent) nodekit.ReconcileResult {
 			if gateProvider == nil {

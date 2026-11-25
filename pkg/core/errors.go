@@ -43,6 +43,10 @@ const (
 	// ErrInstanceLock (spec P4-G3): another runtime instance holds the
 	// lease on the same durable store.
 	ErrInstanceLock = "INSTANCE_LOCKED"
+	// ErrCodeOverflow (spec P2-G3): an exact integer operation would
+	// overflow (or an exact division would not be integral) — the engine
+	// never rounds silently.
+	ErrCodeOverflow = "OVERFLOW"
 )
 
 // Standard Predefined Errors

@@ -632,10 +632,10 @@ func deltaMutator(output json.RawMessage) (store.Mutator, error) {
 	if len(output) == 0 {
 		return nil, nil
 	}
-	var delta map[string]any
-	if err := json.Unmarshal(output, &delta); err != nil {
-		return nil, core.NewSystemError(core.ErrCodeExecutionFailed,
-			"recorded outcome delta is not parseable").WithCause(err)
+	// Exact-integer decode (P2-G3): int64 values survive the round trip.
+	delta, derr := DecodeDeltaJSON(output)
+	if derr != nil {
+		return nil, derr
 	}
 	if len(delta) == 0 {
 		return nil, nil

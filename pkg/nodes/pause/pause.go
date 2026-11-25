@@ -22,6 +22,17 @@ type PauseConfig struct {
 	// Cron (spec P0-G3): a cron expression ("@every 1s") that auto-resumes
 	// the pause even without an event, following CronOutcome.
 	Cron string `config:"cron"`
+	// ReconcileOnTimeout (spec P2-G2): at timeout, query the awaited
+	// operation's status instead of branching blindly — a success result
+	// resumes the run with that outcome, a still-unknown result keeps the
+	// run parked (re-queried at the next timeout).
+	ReconcileOnTimeout bool `config:"reconcileOnTimeout"`
+	// ReconcileNode (spec P2-G2): the node KIND whose reconciler answers
+	// the status query (the kind that performed the awaited effect).
+	ReconcileNode string `config:"reconcileNode"`
+	// StatusKey (spec P2-G2): the state key holding the awaited effect's
+	// idempotency key.
+	StatusKey string `config:"statusKey"`
 }
 
 // @note #review-20260827-003 todo P2 resolved status=resolved priority=P2 tags=#review,#refactoring,#typesafety : Migrate pause node from untyped NodeDefinition to TypedDefinition[PauseConfig]
@@ -176,6 +187,48 @@ var Node = nodekit.Define(nodekit.TypedDefinition[PauseConfig]{
 
 		// No buffered event - check for timeout
 		if reason, _ := nCtx.State["__resume_reason__"].(string); reason == "timeout" {
+			// P2-G2: a timeout on a pause that declares a status query
+			// reconciles the awaited operation instead of failing blindly.
+			// Succeeded resumes with the recorded outcome; a still-unknown
+			// result keeps the run parked (re-armed: the next timeout
+			// re-queries).
+			if nCtx.Config.ReconcileOnTimeout && nCtx.Config.ReconcileNode != "" && nCtx.Config.StatusKey != "" {
+				if statusDef, ok := nodekit.Get(nCtx.Config.ReconcileNode); ok && statusDef.Reconcile != nil {
+					key, _ := nCtx.State[nCtx.Config.StatusKey].(string)
+					queryCtx := nodekit.NodeRunContext{
+						NodeID:         nCtx.NodeID,
+						RunID:          nCtx.RunID,
+						Config:         nCtx.RawConfig,
+						State:          nCtx.State,
+						Resources:      nCtx.Resources,
+						Store:          nCtx.Store,
+						Logger:         nCtx.Logger,
+						Env:            nCtx.Env,
+						Secret:         nCtx.Secret,
+						IdempotencyKey: key,
+					}
+					result := statusDef.Reconcile(ctx, queryCtx, nodekit.ReconcileIntent{
+						RunID:          nCtx.RunID,
+						StageID:        nCtx.NodeID,
+						StepID:         nCtx.NodeID,
+						NodeKind:       nCtx.Config.ReconcileNode,
+						IdempotencyKey: key,
+					})
+					switch result.Decision {
+					case nodekit.ReconcileSucceeded:
+						if len(result.Outcome) > 0 && nCtx.Store != nil {
+							_ = nCtx.Store.Update(ctx, nodekit.PatchMutator(result.Outcome))
+						}
+						return pipeline.Jump("onResume"), nil
+					case nodekit.ReconcileFailed:
+						return pipeline.Jump("onTimeout"), nil
+					default:
+						// Unknown: keep the run parked and re-arm the wait —
+						// the next timeout re-queries (spec P2-G2).
+						return pipeline.PauseForEvent("__pause__", time.Duration(nCtx.Config.Timeout)*time.Millisecond), nil
+					}
+				}
+			}
 			return pipeline.Jump("onTimeout"), nil
 		}
 

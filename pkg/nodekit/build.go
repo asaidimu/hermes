@@ -305,13 +305,14 @@ func BuildBoundedStage(nodeID string, def NodeDefinition, config map[string]any,
 			// If PipelinesRouterFunc is defined, use it directly
 			if def.PipelinesRouterFunc != nil {
 				inst, rerr := def.PipelinesRouterFunc(ctx, NodeRunContext{
-					NodeID:    nodeID,
-					RunID:     pipeline.RunIDFromContext(ctx),
-					Config:    cfg,
-					State:     state,
-					Errors:    errors,
-					Resources: res,
-					Store:     st,
+					NodeID:     nodeID,
+					RunID:      pipeline.RunIDFromContext(ctx),
+					Config:     cfg,
+					State:      state,
+					Errors:     errors,
+					Resources:  res,
+					Store:      st,
+					Reconciler: def.Reconcile,
 				}, results)
 				if rerr != nil {
 					return inst, rerr
@@ -325,6 +326,17 @@ func BuildBoundedStage(nodeID string, def NodeDefinition, config map[string]any,
 					if hasResumeHandle {
 						if target := resolveHandle("onResume"); target != "" && inst.StageID == "" {
 							inst.StageID = target
+						}
+					}
+					// P2-G2: a pause that declares a status query routes its
+					// TIMEOUT back into ITSELF — the resumed segment
+					// re-enters this stage, whose router queries the awaited
+					// operation (Succeeded resumes with the outcome, Failed
+					// takes the onTimeout branch, Unknown re-parks).
+					if recNode, _ := cfg["reconcileNode"].(string); recNode != "" {
+						if recOn, _ := cfg["reconcileOnTimeout"].(bool); recOn {
+							inst.TimeoutResumeStage = nodeID
+							return inst, nil
 						}
 					}
 					if hasTimeoutHandle {

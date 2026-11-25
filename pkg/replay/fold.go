@@ -6,7 +6,6 @@ package replay
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"sort"
@@ -581,9 +580,10 @@ func applyRecordedDeltas(st store.Store, entries []actionlog.Entry) error {
 		if len(entry.Output) == 0 {
 			continue // no delta recorded (step had no state effect)
 		}
-		var delta map[string]any
-		if err := json.Unmarshal(entry.Output, &delta); err != nil {
-			return fmt.Errorf("unmarshal state delta: %w", err)
+		// Exact-integer decode (P2-G3): injected deltas preserve int64.
+		delta, derr := pipeline.DecodeDeltaJSON(entry.Output)
+		if derr != nil {
+			return derr
 		}
 		deltas = append(deltas, delta)
 	}

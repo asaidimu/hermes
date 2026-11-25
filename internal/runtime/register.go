@@ -142,6 +142,11 @@ func (rt *WorkflowRuntime) Register(wf *pipeline.Workflow, opts RegisterOptions)
 	// parks and auto-resumable in-flight runs.
 	rt.bindPendingEffects(record)
 
+	// P2-G1: events persisted but never dispatched are delivered NOW —
+	// the drain needs this workflow's triggers subscribed (a drain at
+	// construction would emit into a bus with no subscribers).
+	rt.drainInbox(context.Background())
+
 	return nil
 }
 
