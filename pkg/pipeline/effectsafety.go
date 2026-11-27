@@ -218,6 +218,10 @@ type StepControls struct {
 	// Visit returns the completed-visit count of a stage in this run —
 	// the visit component of idempotency keys (spec P1-G3). Nil: constant 0.
 	Visit func(pipelineID, stageID string) int
+	// compReg holds the compensation (saga) registry for this run
+	// (spec P4-G1). Attached by the runtime; nil when the host does not
+	// use compensations.
+	compReg *CompensationRegistry
 }
 
 // policy returns the normalized log policy.

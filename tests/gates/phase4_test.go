@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/asaidimu/hermes/pkg/actionlog"
 	"github.com/asaidimu/hermes/pkg/core"
 	"github.com/asaidimu/hermes/pkg/instancelock"
+	"github.com/asaidimu/hermes/pkg/pipeline"
 	"github.com/asaidimu/hermes/tests/fixtures"
 	"github.com/stretchr/testify/require"
 )
@@ -220,4 +222,172 @@ func itoa64(n int64) string {
 		b[pos] = '-'
 	}
 	return string(b[pos:])
+}
+
+// ---------------------------------------------------------------------------
+// P4-G1: Compensation registry (saga)
+// ---------------------------------------------------------------------------
+
+// TestGate_P4_G1_CompensationSaga pins the compensation-registry contract
+// (spec §5 Phase 4, P4-G1):
+//
+//   - Steps 1 and 2 register compensations; step 3 fails permanently.
+//   - Compensations run in reverse order with distinct idempotency keys
+//     and are logged (compensation_started / _completed / _failed).
+//   - A compensation failure parks the result as NeedsAttention.
+//   - A step with no registered compensation is reported as uncompensated,
+//     never silently skipped.
+func TestGate_P4_G1_CompensationSaga(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("reverse_order_success", func(t *testing.T) {
+		log := actionlog.NewMemoryActionLog()
+		reg := pipeline.NewCompensationRegistry()
+		var order []string
+		var mu sync.Mutex
+
+		// Step 1 compensation
+		reg.Register(pipeline.CompensationRecord{
+			StepID: "step-1", StageID: "s1", PipelineID: "p",
+			OriginalKey: "key-1", Label: "undo-1",
+			Fn: func(ctx context.Context, c *pipeline.StepControls) error {
+				mu.Lock()
+				order = append(order, "1")
+				mu.Unlock()
+				return nil
+			},
+		})
+		// Step 2 compensation
+		reg.Register(pipeline.CompensationRecord{
+			StepID: "step-2", StageID: "s2", PipelineID: "p",
+			OriginalKey: "key-2", Label: "undo-2",
+			Fn: func(ctx context.Context, c *pipeline.StepControls) error {
+				mu.Lock()
+				order = append(order, "2")
+				mu.Unlock()
+				return nil
+			},
+		})
+
+		result := pipeline.RunCompensations(ctx, "run-saga-ok", 0, reg, log, nil)
+		require.False(t, result.NeedsAttention)
+		require.Empty(t, result.Failed)
+		require.NoError(t, result.Err)
+		require.Equal(t, []string{"step-2", "step-1"}, result.Compensated)
+		require.Empty(t, result.Uncompensated)
+		// Reverse order: 2 then 1
+		require.Equal(t, []string{"2", "1"}, order)
+
+		entries, err := log.All(ctx, "run-saga-ok", 0)
+		require.NoError(t, err)
+		var started, completed int
+		keys := map[string]bool{}
+		for _, e := range entries {
+			switch e.Kind {
+			case pipeline.KindCompensationStarted:
+				started++
+				keys[e.IdempotencyKey] = true
+			case pipeline.KindCompensationCompleted:
+				completed++
+			}
+		}
+		require.Equal(t, 2, started)
+		require.Equal(t, 2, completed)
+		// Distinct keys derived from original keys
+		require.True(t, keys[pipeline.CompensationKey("key-1", 0)])
+		require.True(t, keys[pipeline.CompensationKey("key-2", 0)])
+		require.NotEqual(t, pipeline.CompensationKey("key-1", 0), pipeline.CompensationKey("key-2", 0))
+	})
+
+	t.Run("compensation_failure_parks_needs_attention", func(t *testing.T) {
+		log := actionlog.NewMemoryActionLog()
+		reg := pipeline.NewCompensationRegistry()
+		boom := errors.New("compensation provider rejected")
+
+		reg.Register(pipeline.CompensationRecord{
+			StepID: "step-a", StageID: "sa", PipelineID: "p",
+			OriginalKey: "key-a",
+			Fn: func(ctx context.Context, c *pipeline.StepControls) error {
+				return nil
+			},
+		})
+		reg.Register(pipeline.CompensationRecord{
+			StepID: "step-b", StageID: "sb", PipelineID: "p",
+			OriginalKey: "key-b",
+			Fn: func(ctx context.Context, c *pipeline.StepControls) error {
+				return boom // fails first in reverse order
+			},
+		})
+
+		result := pipeline.RunCompensations(ctx, "run-saga-fail", 0, reg, log, nil)
+		require.True(t, result.NeedsAttention, "compensation failure must park as needs-attention")
+		require.Equal(t, "step-b", result.Failed)
+		require.ErrorIs(t, result.Err, boom)
+		require.Empty(t, result.Compensated, "no compensation should succeed after the first failure")
+
+		entries, err := log.All(ctx, "run-saga-fail", 0)
+		require.NoError(t, err)
+		var failedKinds int
+		for _, e := range entries {
+			if e.Kind == pipeline.KindCompensationFailed {
+				failedKinds++
+				require.Equal(t, "step-b", e.StepID)
+				require.Contains(t, e.Error, "rejected")
+			}
+		}
+		require.Equal(t, 1, failedKinds)
+	})
+
+	t.Run("uncompensated_reported_never_skipped", func(t *testing.T) {
+		log := actionlog.NewMemoryActionLog()
+		reg := pipeline.NewCompensationRegistry()
+
+		// Explicit uncompensated marker (nil Fn)
+		reg.Register(pipeline.CompensationRecord{
+			StepID: "step-no-comp", StageID: "s", PipelineID: "p",
+			OriginalKey: "key-nc",
+			Fn:          nil,
+		})
+		reg.Register(pipeline.CompensationRecord{
+			StepID: "step-ok", StageID: "s", PipelineID: "p",
+			OriginalKey: "key-ok",
+			Fn: func(ctx context.Context, c *pipeline.StepControls) error {
+				return nil
+			},
+		})
+
+		result := pipeline.RunCompensations(ctx, "run-uncomp", 0, reg, log, nil)
+		require.False(t, result.NeedsAttention)
+		require.Equal(t, []string{"step-ok"}, result.Compensated)
+		require.Equal(t, []string{"step-no-comp"}, result.Uncompensated,
+			"a step with no compensation must be listed, never silently skipped")
+
+		entries, err := log.All(ctx, "run-uncomp", 0)
+		require.NoError(t, err)
+		var uncomp int
+		for _, e := range entries {
+			if e.Kind == pipeline.KindUncompensated {
+				uncomp++
+				require.Equal(t, "step-no-comp", e.StepID)
+			}
+		}
+		require.Equal(t, 1, uncomp)
+	})
+
+	t.Run("empty_registry_is_noop", func(t *testing.T) {
+		reg := pipeline.NewCompensationRegistry()
+		result := pipeline.RunCompensations(ctx, "run-empty", 0, reg, nil, nil)
+		require.Empty(t, result.Compensated)
+		require.Empty(t, result.Uncompensated)
+		require.False(t, result.NeedsAttention)
+	})
+
+	t.Run("controls_attachment", func(t *testing.T) {
+		reg := pipeline.NewCompensationRegistry()
+		controls := &pipeline.StepControls{}
+		controls.AttachCompensationRegistry(reg)
+		require.Same(t, reg, controls.CompensationRegistry())
+		require.Nil(t, (*pipeline.StepControls)(nil).CompensationRegistry())
+	})
 }
