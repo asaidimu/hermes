@@ -34,6 +34,7 @@ import (
 	"context"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/asaidimu/hermes/pkg/backoff"
@@ -215,6 +216,12 @@ type Options struct {
 	// RunDeadline (spec P3-G7): every run this runtime starts gets this
 	// deadline (measured from run start). Zero: no deadline.
 	RunDeadline time.Duration
+	// ShutdownGrace (spec P4-G4): how long Shutdown waits for in-flight
+	// segments to reach a stage boundary, pause, or terminal outcome
+	// before tearing down. An effectful step already past its intent is
+	// allowed to finish and record its outcome within this window. Zero
+	// (default) preserves the legacy immediate-teardown behaviour.
+	ShutdownGrace time.Duration
 }
 
 // Mode mirrors the TS WorkflowExecutionMode. It controls per-workflow run
@@ -377,6 +384,15 @@ type WorkflowRuntime struct {
 	// reconRNG seeds the backoff jitter (deterministic under
 	// Options.Clock-driven tests; seeded once per runtime).
 	reconRNG *rand.Rand
+
+	// Graceful shutdown (spec P4-G4):
+	// shuttingDown is set by Shutdown; new segments are refused.
+	shuttingDown atomic.Bool
+	// inFlight counts executing segments (spawn + resume). Release on
+	// every path that acquired a slot so Shutdown can wait.
+	inFlight sync.WaitGroup
+	// shutdownGrace mirrors Options.ShutdownGrace.
+	shutdownGrace time.Duration
 }
 
 // pausedRun tracks a pipeline that is paused waiting for specific event(s).
@@ -510,6 +526,7 @@ func NewWorkflowRuntime(opts Options) *WorkflowRuntime {
 		after:                  opts.After,
 		runDeadline:            opts.RunDeadline,
 		reconRNG:               rand.New(rand.NewSource(time.Now().UnixNano())),
+		shutdownGrace:          opts.ShutdownGrace,
 	}
 	if rt.clockFn == nil {
 		rt.clockFn = time.Now
@@ -629,17 +646,39 @@ func newRunGate(max int) chan struct{} {
 	return make(chan struct{}, max)
 }
 
-// acquireRunSegment reserves a global execution slot (H5). Returns the
-// release func on success, or (false, nil) when MaxActiveRuns is exceeded —
-// mirroring the per-workflow gate's drop semantics.
+// acquireRunSegment reserves a global execution slot (H5) and registers the
+// segment with the graceful-shutdown WaitGroup (P4-G4). Returns the release
+// func on success, or (false, nil) when MaxActiveRuns is exceeded or the
+// runtime is shutting down — mirroring the per-workflow gate's drop
+// semantics. Every successful acquire MUST release exactly once.
 func (rt *WorkflowRuntime) acquireRunSegment() (bool, func()) {
-	if rt.runGate == nil {
-		return true, func() {}
-	}
-	select {
-	case rt.runGate <- struct{}{}:
-		return true, func() { <-rt.runGate }
-	default:
+	if rt.shuttingDown.Load() {
 		return false, nil
+	}
+	// Track the segment so Shutdown can wait for it to reach a boundary.
+	rt.inFlight.Add(1)
+	releaseGate := func() {}
+	if rt.runGate != nil {
+		select {
+		case rt.runGate <- struct{}{}:
+			releaseGate = func() { <-rt.runGate }
+		default:
+			rt.inFlight.Done()
+			return false, nil
+		}
+	}
+	// Re-check after the gate: Shutdown may have started while we waited
+	// on the semaphore. Drop the slot rather than start new work.
+	if rt.shuttingDown.Load() {
+		releaseGate()
+		rt.inFlight.Done()
+		return false, nil
+	}
+	var once sync.Once
+	return true, func() {
+		once.Do(func() {
+			releaseGate()
+			rt.inFlight.Done()
+		})
 	}
 }

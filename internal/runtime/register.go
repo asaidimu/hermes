@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/asaidimu/hermes/pkg/core"
 	"github.com/asaidimu/hermes/pkg/events"
@@ -318,7 +319,44 @@ func (rt *WorkflowRuntime) releaseBusSubscriptionLocked(eventType string) {
 // ---------------------------------------------------------------------------
 
 // Shutdown gracefully shuts down the runtime and its event source.
+// Shutdown performs a graceful stop (spec P4-G4) then tears down the
+// runtime. With Options.ShutdownGrace > 0:
+//
+//  1. Mark the runtime shutting down so no new segments start.
+//  2. Wait up to ShutdownGrace for in-flight segments to reach a stage
+//     boundary, pause, or terminal outcome. An effectful step already past
+//     its intent is allowed to finish and record its outcome inside this
+//     window — segments cover the whole attempt.
+//  3. Tear down janitor, event source, watches, workflows, and scheduler
+//     as before.
+//
+// With ShutdownGrace == 0 the wait is skipped (legacy immediate teardown).
+// Shutdown is safe to call more than once.
 func (rt *WorkflowRuntime) Shutdown(ctx context.Context) error {
+	// Refuse new segments immediately (P4-G4).
+	rt.shuttingDown.Store(true)
+
+	// Drain in-flight work within the grace window. A clean shutdown leaves
+	// no open intents: every segment that held a slot either completed its
+	// outcome append or parked at a pause/boundary before we tear down.
+	if grace := rt.shutdownGrace; grace > 0 {
+		done := make(chan struct{})
+		go func() {
+			rt.inFlight.Wait()
+			close(done)
+		}()
+		timer := time.NewTimer(grace)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+			rt.logger.Warn("shutdown: grace period elapsed with segments still in flight; proceeding with teardown")
+		case <-ctx.Done():
+			timer.Stop()
+			rt.logger.Warn("shutdown: context cancelled during drain; proceeding with teardown", "error", ctx.Err())
+		}
+	}
+
 	// Stop the terminal-history janitor (Options.RunHistoryTTL) before
 	// tearing down the event source, so no purge races the shutdown.
 	rt.janitorStopOnce.Do(func() {

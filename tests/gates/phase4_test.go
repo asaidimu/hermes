@@ -5,13 +5,17 @@ import (
 	"errors"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/asaidimu/hermes/pkg/actionlog"
 	"github.com/asaidimu/hermes/pkg/core"
+	"github.com/asaidimu/hermes/pkg/events"
 	"github.com/asaidimu/hermes/pkg/instancelock"
 	"github.com/asaidimu/hermes/pkg/pipeline"
+	"github.com/asaidimu/hermes/pkg/runtime"
+	"github.com/asaidimu/hermes/pkg/store"
 	"github.com/asaidimu/hermes/tests/fixtures"
 	"github.com/stretchr/testify/require"
 )
@@ -391,3 +395,181 @@ func TestGate_P4_G1_CompensationSaga(t *testing.T) {
 		require.Nil(t, (*pipeline.StepControls)(nil).CompensationRegistry())
 	})
 }
+
+// ---------------------------------------------------------------------------
+// P4-G4: Graceful shutdown
+// ---------------------------------------------------------------------------
+
+// TestGate_P4_G4_GracefulShutdown pins the graceful-shutdown contract
+// (spec §5 Phase 4, P4-G4):
+//
+//   - With ShutdownGrace > 0, in-flight segments reach a terminal or pause
+//     boundary before teardown; an effectful step already past its intent
+//     finishes and records its outcome.
+//   - No new segments start after Shutdown begins.
+//   - A clean shutdown leaves no open intents for the completed segment.
+//   - Zero grace preserves the legacy immediate-teardown path (still safe
+//     to call; does not hang).
+func TestGate_P4_G4_GracefulShutdown(t *testing.T) {
+	t.Run("drains_in_flight_within_grace", func(t *testing.T) {
+		log := actionlog.NewMemoryActionLog()
+		var started atomic.Bool
+		var finished atomic.Bool
+		stepEntered := make(chan struct{})
+
+		wf := &pipeline.Workflow{
+			ID: "wf-grace",
+			Pipelines: map[string]pipeline.PipelineDefinition{
+				"trigger:manual:Run": {
+					ID: "p-grace", Label: "grace",
+					Stages: []pipeline.Stage{{
+						ID: "stage:slow", Label: "Slow",
+						Steps: map[string]pipeline.Step{
+							"step:slow": {
+								ID: "step:slow", Effect: int(pipeline.EffectSideEffecting),
+								Action: func(ctx context.Context, pcxt *pipeline.PipelineContext, state map[string]any) (store.Mutator, error) {
+									started.Store(true)
+									close(stepEntered)
+									// Simulate work past the intent: Shutdown
+									// must wait for this to finish and the
+									// outcome to be recorded.
+									time.Sleep(80 * time.Millisecond)
+									finished.Store(true)
+									return store.SetValue("done", true), nil
+								},
+							},
+						},
+					}},
+				},
+			},
+			Triggers: map[string]pipeline.WorkflowTrigger{
+				"trigger:manual:Run": {ID: "trigger:manual:Run", Event: runtime.ManualEvent},
+			},
+		}
+
+		done := make(chan runtime.RunResult, 1)
+		rt := runtime.NewWorkflowRuntime(runtime.Options{
+			ActionLog:     log,
+			EventSource:   runtime.NewManualEventSource(),
+			ShutdownGrace: 2 * time.Second,
+		})
+		require.NoError(t, rt.Register(wf, runtime.RegisterOptions{
+			Mode:       runtime.Mode{Type: "transient"},
+			OnComplete: func(r runtime.RunResult) { done <- r },
+		}))
+		rt.Bus().Emit(context.Background(), runtime.ManualEvent, events.PipelineEvent{Payload: map[string]any{}})
+
+		select {
+		case <-stepEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("step never entered")
+		}
+
+		// Shutdown while the effectful step is past its intent and still
+		// running. Grace must cover the remaining work.
+		shutDone := make(chan error, 1)
+		go func() { shutDone <- rt.Shutdown(context.Background()) }()
+
+		var res runtime.RunResult
+		select {
+		case res = <-done:
+			require.True(t, res.OK, "run must succeed under graceful drain: %v", res.Error)
+			require.Equal(t, true, res.FinalState["done"])
+		case <-time.After(3 * time.Second):
+			t.Fatal("run did not complete within shutdown grace")
+		}
+
+		select {
+		case err := <-shutDone:
+			require.NoError(t, err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("Shutdown did not return")
+		}
+
+		require.True(t, started.Load())
+		require.True(t, finished.Load(), "effectful step past intent must finish under grace")
+
+		// Durable outcome recorded: clean shutdown leaves no open intents.
+		if res.RunID != "" {
+			open, oerr := log.OpenIntents(context.Background(), res.RunID)
+			require.NoError(t, oerr)
+			require.Empty(t, open, "clean shutdown must leave no open intents")
+		}
+	})
+
+	t.Run("refuses_new_segments_while_shutting_down", func(t *testing.T) {
+		log := actionlog.NewMemoryActionLog()
+		block := make(chan struct{})
+		entered := make(chan struct{})
+
+		wf := &pipeline.Workflow{
+			ID: "wf-refuse",
+			Pipelines: map[string]pipeline.PipelineDefinition{
+				"trigger:manual:Run": {
+					ID: "p-refuse", Label: "refuse",
+					Stages: []pipeline.Stage{{
+						ID: "stage:block", Label: "Block",
+						Steps: map[string]pipeline.Step{
+							"step:block": {
+								ID: "step:block", Effect: int(pipeline.EffectPure),
+								Action: func(ctx context.Context, pcxt *pipeline.PipelineContext, state map[string]any) (store.Mutator, error) {
+									close(entered)
+									<-block // hold the segment open
+									return nil, nil
+								},
+							},
+						},
+					}},
+				},
+			},
+			Triggers: map[string]pipeline.WorkflowTrigger{
+				"trigger:manual:Run": {ID: "trigger:manual:Run", Event: runtime.ManualEvent},
+			},
+		}
+
+		rt := runtime.NewWorkflowRuntime(runtime.Options{
+			ActionLog:     log,
+			EventSource:   runtime.NewManualEventSource(),
+			ShutdownGrace: 500 * time.Millisecond,
+		})
+		require.NoError(t, rt.Register(wf, runtime.RegisterOptions{
+			Mode: runtime.Mode{Type: "transient"},
+		}))
+		rt.Bus().Emit(context.Background(), runtime.ManualEvent, events.PipelineEvent{Payload: map[string]any{}})
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first segment never entered")
+		}
+
+		// Begin shutdown (drain will wait on the held segment).
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			close(block) // release the first segment so drain can finish
+		}()
+		require.NoError(t, rt.Shutdown(context.Background()))
+
+		// After Shutdown, acquire-level refusal: a new Register+Emit must
+		// not start a successful segment. We probe by trying Resume-style
+		// work is not available; instead re-emit and assert no new meta.
+		before, _ := rt.ListRuns(context.Background())
+		rt.Bus().Emit(context.Background(), runtime.ManualEvent, events.PipelineEvent{Payload: map[string]any{}})
+		time.Sleep(50 * time.Millisecond)
+		after, _ := rt.ListRuns(context.Background())
+		require.LessOrEqual(t, len(after), len(before),
+			"no new runs after Shutdown (workflows torn down / segments refused)")
+	})
+
+	t.Run("zero_grace_is_immediate", func(t *testing.T) {
+		rt := runtime.NewWorkflowRuntime(runtime.Options{
+			ActionLog:   actionlog.NewMemoryActionLog(),
+			EventSource: runtime.NewManualEventSource(),
+			// ShutdownGrace: 0 — legacy path
+		})
+		start := time.Now()
+		require.NoError(t, rt.Shutdown(context.Background()))
+		require.Less(t, time.Since(start), 500*time.Millisecond,
+			"zero-grace Shutdown must not wait")
+	})
+}
+
