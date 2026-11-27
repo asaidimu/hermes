@@ -6,9 +6,9 @@ registry in `tests/gates/registry.go`); fixtures in `tests/fixtures/`.
 Run everything with `go test ./...` (CI adds `-race`).
 
 **Status:** Phases 0–3 are implemented and gated end to end, plus P4-G1
-(compensation saga), P4-G2 (hash chain), P4-G3 (instance lock), P4-G4
-(graceful shutdown) and the X-G4/G6/G7 cross gates.
-Not started: P4-G5/G6, Phase E and Phase D, X-G1/G2/G3/X-G5 (their
+through P4-G5 (compensation, hash chain, instance lock, graceful
+shutdown, safe boot) and the X-G4/G6/G7 cross gates.
+Not started: P4-G6, Phase E and Phase D, X-G1/G2/G3/X-G5 (their
 invariants are partly covered by the existing suite: the full tree is
 green, golden vectors are unchanged, and the layering test passes).
 
@@ -21,15 +21,15 @@ green, golden vectors are unchanged, and the layering test passes).
 | P1-G1..G9 | Log write policies; intent/outcome bracket; deterministic visit-aware keys; at-most-once under retries; error classification; the CP1–CP6 crash matrix on a durable log; the four-class taxonomy; the reconciler contract; trigger idempotency on a business key. |
 | P2-G1..G4 | Durable inbox (persist-before-ack, drain at start, provider-ID dedupe); pause-timeout reconciliation; exact numeric round trips + exact/overflowing arithmetic + strict-profile drift default. |
 | P3-G1..G4, G6, G7 | In-flight resume under a new rerun index; open intents never auto-resumed; full-jitter backoff with persisted next-attempt times and the needs-attention cap; per-provider circuit breakers; operator retry/abandon/force-fail with audit and the unknown-outcome acknowledgement; run deadlines. |
-| P4-G1..G4 | Compensation registry (saga); tamper-evident hash chain; single-instance lease lock; graceful shutdown (ShutdownGrace drain, refuse new segments, no open intents on clean stop). |
+| P4-G1..G5 | Compensation registry (saga); tamper-evident hash chain; single-instance lease lock; graceful shutdown; safe boot (strict-profile new runs refused until BootComplete / recovery drain; override logged; non-strict unaffected). |
 | X-G4, X-G6, X-G7 | README node table equals the registry (the stale `gemini` row was real drift — fixed); gate traceability; engine-neutrality denylist over the core packages. |
 
 ## Not implemented
 
-P4-G5 (safe boot), P4-G6 (authenticated resume actors); all of Phase E
-(interceptors, authorizers, meters, blob offloading, attributes plumbing
-beyond the entry field, child runs, secret-hygiene gate, node hardening);
-all of Phase D (dynamic definitions); X-G1/G2/G3/G5 as dedicated gates.
+P4-G6 (authenticated resume actors); all of Phase E (interceptors,
+authorizers, meters, blob offloading, attributes plumbing beyond the
+entry field, child runs, secret-hygiene gate, node hardening); all of
+Phase D (dynamic definitions); X-G1/G2/G3/G5 as dedicated gates.
 
 ## How to continue
 

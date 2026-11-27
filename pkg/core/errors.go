@@ -47,6 +47,11 @@ const (
 	// overflow (or an exact division would not be integral) — the engine
 	// never rounds silently.
 	ErrCodeOverflow = "OVERFLOW"
+	// ErrCodeSafeBoot (spec P4-G5): a new run of a strict-profile workflow
+	// was refused because recovery/reconciliation has not finished. Other
+	// (non-strict) workflows are unaffected. Hosts clear the gate with
+	// BootComplete; an override is logged.
+	ErrCodeSafeBoot = "SAFE_BOOT"
 )
 
 // Standard Predefined Errors

@@ -399,6 +399,24 @@ func (rt *WorkflowRuntime) Run(ctx context.Context, nodes []compiler.Node, edges
 // ---------------------------------------------------------------------------
 
 func (rt *WorkflowRuntime) executePipeline(record *workflowRecord, triggerID string, evt events.PipelineEvent) RunResult {
+	// P4-G5: strict-profile workflows refuse NEW runs while the safe-boot
+	// gate is closed (recovery/reconciliation unfinished, or strict host
+	// has not called BootComplete). Recovery re-executions and paused
+	// resumes use other entry points and are not gated here. Non-strict
+	// workflows are unaffected.
+	strict := rt.strictProfile || (record != nil && record.opts.StrictProfile)
+	if strict && rt.safeBootActive.Load() {
+		rt.logger.Warn("run rejected by safe-boot gate (recovery not complete)",
+			"workflowId", record.workflow.ID, "triggerId", triggerID)
+		return RunResult{
+			WorkflowID: record.workflow.ID,
+			TriggerID:  triggerID,
+			Status:     "failed",
+			Error: core.NewSystemError(core.ErrCodeSafeBoot,
+				"safe boot: new runs of strict-profile workflows are refused until recovery finishes or BootComplete is called"),
+		}
+	}
+
 	// H5: the GLOBAL segment gate. Acquired before anything is created — a
 	// rejected start mints no store, no run id, no meta. The slot covers
 	// the whole segment (Run to its terminal/pause boundary; a paused run

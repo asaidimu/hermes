@@ -406,6 +406,13 @@ func (rt *WorkflowRuntime) bindPendingEffects(record *workflowRecord) {
 		delete(rt.pendingResumes, p.runID)
 	}
 	rt.mu.Unlock()
+	// P4-G5: if this bind drained the last staged recovery work and the
+	// host is not on a strict profile that requires explicit BootComplete,
+	// open the safe-boot gate. Strict-profile runtimes stay closed until
+	// BootComplete.
+	if !rt.strictProfile {
+		rt.refreshSafeBoot()
+	}
 
 	for _, p := range recons {
 		// H1.2: a drifted definition refuses the park binding; the entry

@@ -250,6 +250,12 @@ type RegisterOptions struct {
 	OnPause    func(RunResult)
 	OnResume   func(RunResult)
 	OnCleanup  func()
+	// StrictProfile (spec P4-G5) marks this workflow as subject to the
+	// safe-boot gate: new runs are refused until recovery/reconciliation
+	// finish (or BootComplete is called). Non-strict workflows on the
+	// same runtime are unaffected. When the runtime itself was built with
+	// Options.StrictProfile, every registration is treated as strict.
+	StrictProfile bool
 }
 
 // RunHandle exposes a live run to onPrepare hooks (mirrors the TS RunContext
@@ -393,6 +399,14 @@ type WorkflowRuntime struct {
 	inFlight sync.WaitGroup
 	// shutdownGrace mirrors Options.ShutdownGrace.
 	shutdownGrace time.Duration
+
+	// Safe boot (spec P4-G5):
+	// strictProfile mirrors Options.StrictProfile (runtime-wide default).
+	strictProfile bool
+	// safeBootActive is true until recovery/reconciliation pending work is
+	// drained or BootComplete is called. New runs of strict-profile
+	// workflows are refused while it is true; other workflows are not.
+	safeBootActive atomic.Bool
 }
 
 // pausedRun tracks a pipeline that is paused waiting for specific event(s).
@@ -527,6 +541,7 @@ func NewWorkflowRuntime(opts Options) *WorkflowRuntime {
 		runDeadline:            opts.RunDeadline,
 		reconRNG:               rand.New(rand.NewSource(time.Now().UnixNano())),
 		shutdownGrace:          opts.ShutdownGrace,
+		strictProfile:          opts.StrictProfile,
 	}
 	if rt.clockFn == nil {
 		rt.clockFn = time.Now
@@ -625,7 +640,58 @@ func NewWorkflowRuntime(opts Options) *WorkflowRuntime {
 	// No-op without an action log or without the RunEnumerator
 	// capability (docs/RECOVERY.md).
 	rt.Recover(context.Background())
+	// P4-G5: while recovery staged work remains (or the host opted into
+	// the strict profile), keep the safe-boot gate closed so new runs of
+	// strict-profile workflows are refused until BootComplete / drain.
+	rt.refreshSafeBoot()
 	return rt
+}
+
+// refreshSafeBoot sets safeBootActive when recovery still has staged work
+// or the runtime is in the strict profile (spec P4-G5). Called after
+// Recover and after each bind that may have drained pending maps.
+func (rt *WorkflowRuntime) refreshSafeBoot() {
+	rt.mu.Lock()
+	pending := len(rt.pendingRecons) > 0 || len(rt.pendingResumes) > 0
+	rt.mu.Unlock()
+	if pending || rt.strictProfile {
+		// Strict profile keeps the gate closed until BootComplete even
+		// when Recover found nothing — hosts must acknowledge boot.
+		if pending {
+			rt.safeBootActive.Store(true)
+			return
+		}
+		// Strict with no pending: still start closed; BootComplete opens it.
+		if rt.strictProfile {
+			rt.safeBootActive.Store(true)
+		}
+		return
+	}
+	rt.safeBootActive.Store(false)
+}
+
+// BootComplete opens the safe-boot gate (spec P4-G5). When override is true
+// and recovery still has staged work, the call is logged as an operator
+// action and the gate opens anyway. Non-strict workflows were never gated.
+func (rt *WorkflowRuntime) BootComplete(override bool) {
+	rt.mu.Lock()
+	pending := len(rt.pendingRecons) > 0 || len(rt.pendingResumes) > 0
+	rt.mu.Unlock()
+	if pending && !override {
+		rt.logger.Warn("boot complete refused: recovery still has staged work; pass override=true to force")
+		return
+	}
+	if pending && override {
+		rt.logOperatorAction(context.Background(), "", "safe-boot-override", "host",
+			"BootComplete(override=true) while pending recovery work remained")
+		rt.logger.Warn("safe-boot override: opening gate with staged recovery work still present")
+	}
+	rt.safeBootActive.Store(false)
+}
+
+// SafeBootActive reports whether the safe-boot gate is currently closed.
+func (rt *WorkflowRuntime) SafeBootActive() bool {
+	return rt.safeBootActive.Load()
 }
 
 // Bus returns the runtime's root event bus.
