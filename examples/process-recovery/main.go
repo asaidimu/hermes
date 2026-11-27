@@ -12,10 +12,12 @@
 //	                           fresh child recovers, resumes, reaches x=1 y=2.
 //	scenario 2 "SIGKILL"     — child serves to paused, parent SIGKILLs it;
 //	                           fresh child recovers the pause, resumes, x=1 y=2.
-//	scenario 3 "mid-run kill"— child SIGKILLs itself inside stage:a (before any
-//	                           checkpoint); fresh child classifies the run as
-//	                           in-flight ("recording"), refuses to invent a
-//	                           continuation, and leaves the log intact.
+//	scenario 3 "mid-run kill"— child SIGKILLs itself inside effectful stage:a
+//	                           (after step_intent, before outcome/checkpoint);
+//	                           fresh child classifies the run as
+//	                           needs-reconciliation (open intent, P3-G2),
+//	                           refuses to invent a continuation, and leaves
+//	                           the log intact.
 //
 // Run with: go run ./examples/process-recovery
 package main
@@ -294,11 +296,14 @@ func childInspect(dbPath, runID string) {
 	if err != nil {
 		fatal("inspect: action log unavailable: %v", err)
 	}
+	// Mid-effect SIGKILL leaves an open step_intent. Recover therefore
+	// classifies the run as needs-reconciliation (P3-G2 / INV-3), not the
+	// generic in-flight "recording" status used when there is no open intent.
 	fmt.Printf("INFLIGHT status=%s entries=%d\n", meta.Status, len(entries))
 
 	res := rt.Resume(runID, nil)
 	fmt.Printf("RESUME ok=%v status=%s err=%v\n", res.OK, res.Status, res.Error)
-	if string(meta.Status) != "recording" || res.OK {
+	if string(meta.Status) != "needs-reconciliation" || res.OK {
 		os.Exit(3)
 	}
 	_ = rt.Shutdown(ctx)
@@ -355,7 +360,7 @@ func parent() {
 		fmt.Println("RESULT scenario2=FAIL")
 	}
 
-	fmt.Println("\n=== scenario 3: killed mid-run (in-flight run is classified, never auto-continued) ===")
+	fmt.Println("\n=== scenario 3: killed mid-run (open intent → needs-reconciliation, never auto-continued) ===")
 	if runScenarioMidKill(self, filepath.Join(tmp, "s3.db")) {
 		fmt.Println("RESULT scenario3=PASS")
 		pass++
@@ -448,8 +453,10 @@ func serveThenKill(self, dbPath string) (string, error) {
 	return "", fmt.Errorf("serve child never reported PAUSED")
 }
 
-// runScenarioMidKill: child SIGKILLs itself inside stage:a; a fresh process
-// must classify the run as in-flight and refuse to invent a continuation.
+// runScenarioMidKill: child SIGKILLs itself inside effectful stage:a after
+// the step_intent is durable. A fresh process must classify the run as
+// needs-reconciliation (open intent, P3-G2) and refuse to invent a
+// continuation via Resume.
 func runScenarioMidKill(self, dbPath string) bool {
 	outA, errA := runChild(self, "crash", dbPath)
 	fmt.Printf("--- child A (crash mid-run) ---\n%s", indent(outA))
@@ -472,7 +479,7 @@ func runScenarioMidKill(self, dbPath string) bool {
 		fmt.Printf("inspect child failed: %v\n", errB)
 		return false
 	}
-	return strings.Contains(outB, "INFLIGHT status=recording") &&
+	return strings.Contains(outB, "INFLIGHT status=needs-reconciliation") &&
 		strings.Contains(outB, "RESUME ok=false")
 }
 
