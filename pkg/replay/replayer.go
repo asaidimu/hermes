@@ -11,6 +11,7 @@ import (
 
 	"github.com/asaidimu/hermes/pkg/actionlog"
 	"github.com/asaidimu/hermes/pkg/core"
+	"github.com/asaidimu/hermes/pkg/extension"
 	"github.com/asaidimu/hermes/pkg/pipeline"
 	"github.com/asaidimu/hermes/pkg/store"
 )
@@ -37,6 +38,10 @@ type DefinitionResolver func(pipelineID string) (*pipeline.PipelineDefinition, b
 type Replayer struct {
 	log     actionlog.Store
 	resolve DefinitionResolver
+	// blobStore resolves PE-G4 reference markers found in recorded deltas.
+	// Nil means a reference fails the fold loudly rather than silently
+	// materialising as an opaque map.
+	blobStore extension.BlobStore
 }
 
 // NewReplayer creates a Replayer that reads from the given action log
@@ -45,6 +50,14 @@ func NewReplayer(log actionlog.Store, resolve DefinitionResolver) *Replayer {
 	return &Replayer{
 		log:     log,
 		resolve: resolve,
+	}
+}
+
+// SetBlobStore attaches the payload store used to resolve PE-G4 blob
+// references during replay. It is safe to call before Rebuild/StateAt.
+func (rp *Replayer) SetBlobStore(s extension.BlobStore) {
+	if rp != nil {
+		rp.blobStore = s
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/asaidimu/hermes/pkg/core"
+	"github.com/asaidimu/hermes/pkg/extension"
 )
 
 // Run status values (PipelineRunResult.Status and runtime RunResult.Status).
@@ -30,6 +31,11 @@ const (
 	StatusNeedsAttention      = "needs-attention"
 	StatusExpired             = "expired"
 )
+
+// BlobDefaultThresholdBytes is the encoded-value size at which PE-G4
+// offloads a state delta value through the configured BlobStore. It is a
+// generic engine budget, not a domain limit.
+const BlobDefaultThresholdBytes = 64 * 1024
 
 // LogFailurePolicy values (spec P1-G1): what happens when a durable log
 // append the step path needs fails.
@@ -118,6 +124,49 @@ func AsNeedsReconciliation(err error) (*NeedsReconciliationError, bool) {
 		return nr, true
 	}
 	return nil, false
+}
+
+// NeedsApprovalError signals that a pre-effect authoriser asked for an
+// approval (spec PE-G2). The run parks as paused; it is neither a failure nor
+// a reason to re-execute the effect.
+type NeedsApprovalError struct {
+	RunID       string
+	PipelineID  string
+	StageID     string
+	StepID      string
+	Key         string
+	Rule        string
+	EffectClass Effect
+}
+
+func (e *NeedsApprovalError) Error() string {
+	return fmt.Sprintf("run %s: step %s needs approval (rule %s, key %s)",
+		e.RunID, e.StepID, e.Rule, shortKey(e.Key))
+}
+
+// AsNeedsApproval extracts an approval park from an error chain.
+func AsNeedsApproval(err error) (*NeedsApprovalError, bool) {
+	var na *NeedsApprovalError
+	if errors.As(err, &na) {
+		return na, true
+	}
+	return nil, false
+}
+
+// AuthorizationDeniedError records a deny decision and its rule label. The
+// action is never invoked and the decision is logged (PE-G2).
+type AuthorizationDeniedError struct {
+	StepID string
+	Rule   string
+	Detail string
+}
+
+func (e *AuthorizationDeniedError) Error() string {
+	msg := fmt.Sprintf("step %s: effect denied by rule %q", e.StepID, e.Rule)
+	if e.Detail != "" {
+		msg += ": " + e.Detail
+	}
+	return msg
 }
 
 func shortKey(k string) string {
@@ -222,6 +271,35 @@ type StepControls struct {
 	// (spec P4-G1). Attached by the runtime; nil when the host does not
 	// use compensations.
 	compReg *CompensationRegistry
+
+	// Interceptors run in registration order around every step visit
+	// (spec PE-G1). They are advisory: Before may veto a step, After may
+	// annotate its log entry but never changes the outcome.
+	Interceptors []extension.Interceptor
+	// Authorizer decides whether an effect may run (spec PE-G2/INV-8).
+	// A nil authorizer means "allow" unless RequireAuthorizer is set.
+	Authorizer extension.Authorizer
+	// RequireAuthorizer makes effectful steps fail closed when no
+	// authorizer is configured (strict-profile hosts may set this).
+	RequireAuthorizer bool
+	// Meters reserves capacity for effectful steps (spec PE-G3/INV-10).
+	// Reservations are committed on outcome and released on failure.
+	Meters *extension.Registry
+	// BlobStore offloads large step payloads by reference (spec PE-G4).
+	BlobStore extension.BlobStore
+	// BlobThresholdBytes is the minimum encoded value size eligible for
+	// offloading. Zero uses BlobDefaultThresholdBytes.
+	BlobThresholdBytes int
+	// ChildLauncher lets a step start dynamic child runs (spec PE-G6). The
+	// engine supplies no launcher by default; hosts or node packages do.
+	ChildLauncher ChildRunLauncher
+	// DryRun executes pure steps but replaces effectful ones with declared
+	// stand-ins and writes to a separate log namespace (spec PD-G6).
+	DryRun bool
+	// StandInRegistry maps a node kind (or "effect:<class>") to a stand-in
+	// used instead of the real action during a dry run (spec PD-G6). A nil
+	// map means effectful steps are skipped with a no-op mutator.
+	StandIns map[string]EffectStandIn
 }
 
 // policy returns the normalized log policy.
@@ -269,4 +347,82 @@ func (c *StepControls) visit(pipelineID, stageID string) int {
 		return 0
 	}
 	return c.Visit(pipelineID, stageID)
+}
+
+// interceptors returns the configured interceptor chain.
+func (c *StepControls) interceptors() []extension.Interceptor {
+	if c == nil {
+		return nil
+	}
+	return c.Interceptors
+}
+
+// authorizer returns the configured authorizer (nil: implicit allow).
+func (c *StepControls) authorizer() extension.Authorizer {
+	if c == nil {
+		return nil
+	}
+	return c.Authorizer
+}
+
+// meters returns the configured meter registry (nil: no limits).
+func (c *StepControls) meters() *extension.Registry {
+	if c == nil {
+		return nil
+	}
+	return c.Meters
+}
+
+// blobStore returns the configured payload store (nil: no offloading).
+func (c *StepControls) blobStore() extension.BlobStore {
+	if c == nil {
+		return nil
+	}
+	return c.BlobStore
+}
+
+// requireAuthorizer reports whether an authorizer is mandatory for effectful
+// steps (nil controls: no).
+func (c *StepControls) requireAuthorizer() bool {
+	return c != nil && c.RequireAuthorizer
+}
+
+// dryRun reports whether effectful steps use stand-ins (nil controls: no).
+func (c *StepControls) dryRun() bool {
+	return c != nil && c.DryRun
+}
+
+// standIn resolves the stand-in for a node kind or effect class.
+func (c *StepControls) standIn(nodeKind, effectClass string) EffectStandIn {
+	if c == nil || len(c.StandIns) == 0 {
+		return nil
+	}
+	if f := c.StandIns[nodeKind]; f != nil {
+		return f
+	}
+	return c.StandIns["effect:"+effectClass]
+}
+
+// blobThreshold returns the offload threshold, or the default when unset.
+func (c *StepControls) blobThreshold() int {
+	if c != nil && c.BlobThresholdBytes > 0 {
+		return c.BlobThresholdBytes
+	}
+	return BlobDefaultThresholdBytes
+}
+
+// childLauncher returns the dynamic child-run seam (nil: not configured).
+func (c *StepControls) childLauncher() ChildRunLauncher {
+	if c == nil {
+		return nil
+	}
+	return c.ChildLauncher
+}
+
+// standIns returns the configured dry-run stand-in map (nil: none).
+func (c *StepControls) standIns() map[string]EffectStandIn {
+	if c == nil {
+		return nil
+	}
+	return c.StandIns
 }

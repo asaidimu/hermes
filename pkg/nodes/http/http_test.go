@@ -76,8 +76,8 @@ func httpRun(ctx context.Context, nodeID string, config map[string]any) (func(ma
 // real workflow runs. See ssrfGuardDisabledForTests in http.go.
 func allowLoopbackForTest(t *testing.T) {
 	t.Helper()
-	ssrfGuardDisabledForTests = true
-	t.Cleanup(func() { ssrfGuardDisabledForTests = false })
+	ssrfGuardDisabledForTests.Store(true)
+	t.Cleanup(func() { ssrfGuardDisabledForTests.Store(false) })
 }
 
 func TestSSRFBlock(t *testing.T) {

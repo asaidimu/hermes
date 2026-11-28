@@ -6,6 +6,8 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+
 	"github.com/asaidimu/hermes/pkg/watch"
 
 	"github.com/asaidimu/hermes/pkg/actionlog"
@@ -14,6 +16,121 @@ import (
 	"github.com/asaidimu/hermes/pkg/pipeline"
 	"github.com/asaidimu/hermes/pkg/store"
 )
+
+// ResumeWithActor resumes a paused run after recording who resumed it and
+// why (spec P4-G6). The authorizer and initiator-self rule are evaluated
+// BEFORE the pause is consumed: a refusal leaves the pause resumable by a
+// different actor. Every decision — allowed or refused — is appended to the
+// action log with the actor, reason and rule label verbatim.
+func (rt *WorkflowRuntime) ResumeWithActor(ctx context.Context, runID, actor, reason string) RunResult {
+	rt.mu.RLock()
+	paused, ok := rt.paused[runID]
+	rt.mu.RUnlock()
+	if !ok {
+		return RunResult{
+			RunID:  runID,
+			OK:     false,
+			Status: "failed",
+			Error:  core.NewSystemError(core.ErrCodeNotFound, "no paused run found for "+runID),
+		}
+	}
+
+	initiator := rt.runInitiator(runID)
+	rule := "implicit-allow"
+	allow := true
+	if rt.refuseInitiatorResume && initiator != "" && actor == initiator {
+		allow = false
+		rule = "initiator-self"
+		reason = "initiator may not resume its own run: " + reason
+	}
+	if allow && rt.resumeAuthorizer != nil {
+		var authReason string
+		allow, rule, authReason = rt.resumeAuthorizer(ctx, runID, actor)
+		if authReason != "" {
+			reason = authReason
+		}
+	}
+	rt.logResumeDecision(ctx, runID, actor, reason, initiator, rule, allow)
+	if !allow {
+		return RunResult{
+			RunID:      runID,
+			WorkflowID: paused.workflowID,
+			TriggerID:  paused.triggerID,
+			PipelineID: paused.pipelineID,
+			OK:         false,
+			Status:     "failed",
+			Error: core.NewSystemError(core.ErrCodeUnauthorized,
+				fmt.Sprintf("resume of %s by %s refused by rule %s", runID, actor, rule)),
+		}
+	}
+
+	return rt.Resume(runID, map[string]any{
+		"__resume_actor__":  actor,
+		"__resume_reason__": reason,
+	})
+}
+
+// runInitiator reads the recorded initiator from run metadata, falling back
+// to the action log when the in-memory meta cache has been evicted.
+func (rt *WorkflowRuntime) runInitiator(runID string) string {
+	rt.mu.RLock()
+	if meta := rt.runMetas[runID]; meta != nil {
+		if s, ok := meta.Metadata["initiator"].(string); ok {
+			rt.mu.RUnlock()
+			return s
+		}
+	}
+	rt.mu.RUnlock()
+	if rt.actionLog == nil {
+		return ""
+	}
+	entries, err := rt.actionLog.All(context.Background(), runID, 0)
+	if err != nil {
+		return ""
+	}
+	for _, entry := range entries {
+		if entry.Type != "operator:start" {
+			continue
+		}
+		var payload struct {
+			Actor string `json:"actor"`
+		}
+		if json.Unmarshal(entry.Payload, &payload) == nil {
+			return payload.Actor
+		}
+	}
+	return ""
+}
+
+func (rt *WorkflowRuntime) logResumeDecision(ctx context.Context, runID, actor, reason, initiator, rule string, allow bool) {
+	if rt.actionLog == nil {
+		return
+	}
+	decision := "deny"
+	if allow {
+		decision = "allow"
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"action":    "resume",
+		"actor":     actor,
+		"reason":    reason,
+		"initiator": initiator,
+		"rule":      rule,
+		"decision":  decision,
+		"runId":     runID,
+	})
+	_, _ = rt.actionLog.Append(ctx, actionlog.Entry{
+		RunID:   runID,
+		Kind:    actionlog.KindOperatorAction,
+		Type:    "operator:resume",
+		Payload: payload,
+		Attributes: map[string]string{
+			"auth.decision": decision,
+			"auth.rule":     rule,
+			"actor":         actor,
+		},
+	})
+}
 
 // Resume resumes a paused pipeline by runID with the event payload that arrived.
 // The pipeline resumes from its checkpoint entry address.

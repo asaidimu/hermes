@@ -6,12 +6,14 @@ package replay
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"sort"
 	"strings"
 
 	"github.com/asaidimu/hermes/pkg/actionlog"
+	"github.com/asaidimu/hermes/pkg/extension"
 	"github.com/asaidimu/hermes/pkg/pipeline"
 	"github.com/asaidimu/hermes/pkg/store"
 )
@@ -164,7 +166,7 @@ func (rp *Replayer) walkDef(ctx context.Context, def *pipeline.PipelineDefinitio
 						// delta; replaying the sequence reproduces the
 						// final state). Don't re-execute — side effects
 						// must not be duplicated (INV-4).
-						if err := applyRecordedDeltas(st, recorded); err != nil {
+						if err := rp.applyRecordedDeltas(st, recorded); err != nil {
 							return StepAddress{}, fmt.Errorf(
 								"apply recorded deltas for step %s: %w", step.ID, err)
 						}
@@ -491,7 +493,7 @@ func (rp *Replayer) foldDef(ctx context.Context, def *pipeline.PipelineDefinitio
 				if step.ID == addr.Step {
 					continue
 				}
-				if err := foldStep(ctx, st, byStep, step); err != nil {
+				if err := rp.foldStep(ctx, st, byStep, step); err != nil {
 					return err
 				}
 			}
@@ -500,7 +502,7 @@ func (rp *Replayer) foldDef(ctx context.Context, def *pipeline.PipelineDefinitio
 
 		// Stages before the target: fold in every step.
 		for _, step := range sortedSteps(stage.Steps) {
-			if err := foldStep(ctx, st, byStep, step); err != nil {
+			if err := rp.foldStep(ctx, st, byStep, step); err != nil {
 				return err
 			}
 		}
@@ -511,13 +513,13 @@ func (rp *Replayer) foldDef(ctx context.Context, def *pipeline.PipelineDefinitio
 // foldStep folds one step's contribution into a replayed store: the
 // recorded delta for an effectful step (a no-op when the step has no
 // recording yet), or re-execution for a pure step.
-func foldStep(ctx context.Context, st store.Store, byStep map[string][]actionlog.Entry, step pipeline.Step) error {
+func (rp *Replayer) foldStep(ctx context.Context, st store.Store, byStep map[string][]actionlog.Entry, step pipeline.Step) error {
 	if pipeline.Effect(step.Effect).IsEffectful() {
 		recorded := byStep[step.ID]
 		if len(recorded) == 0 {
 			return nil
 		}
-		return applyRecordedDeltas(st, recorded)
+		return rp.applyRecordedDeltas(st, recorded)
 	}
 	// A pure step that fails under replay contributed nothing to the
 	// recorded state (the run stopped at it): the projection skips it
@@ -574,7 +576,7 @@ func sortedSteps(steps map[string]pipeline.Step) []pipeline.Step {
 // measured 4× on the 1000-entry rebuild bench). A malformed delta fails
 // the whole fold BEFORE any application — the rebuild aborts and the
 // rebuilt store is discarded either way.
-func applyRecordedDeltas(st store.Store, entries []actionlog.Entry) error {
+func (rp *Replayer) applyRecordedDeltas(st store.Store, entries []actionlog.Entry) error {
 	deltas := make([]map[string]any, 0, len(entries))
 	for _, entry := range entries {
 		if len(entry.Output) == 0 {
@@ -590,6 +592,18 @@ func applyRecordedDeltas(st store.Store, entries []actionlog.Entry) error {
 	return st.Update(context.Background(), func(state map[string]any) error {
 		for _, delta := range deltas {
 			for k, v := range delta {
+				if ref, ok := extension.IsBlobRef(v); ok {
+					raw, err := extension.Resolve(context.Background(), rp.blobStore, ref)
+					if err != nil {
+						return err
+					}
+					var resolved any
+					if err := json.Unmarshal(raw, &resolved); err != nil {
+						return fmt.Errorf("blob %s: decode payload: %w", ref.Ref, err)
+					}
+					state[k] = resolved
+					continue
+				}
 				state[k] = v
 			}
 		}

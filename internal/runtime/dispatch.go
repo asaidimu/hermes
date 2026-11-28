@@ -19,6 +19,10 @@ import (
 	"github.com/asaidimu/hermes/pkg/watch"
 )
 
+// initiatorEventKey carries the run initiator from RunOptions to
+// executePipeline without becoming a user-visible state field (P4-G6).
+const initiatorEventKey = "__hermes_initiator__"
+
 // dispatch fans a bus event out to every matching trigger and spawns runs in
 // the background (mirrors WorkflowRuntime.dispatch + spawnRun). It also resumes
 // any paused runs that are waiting for this event type.
@@ -368,7 +372,11 @@ func (rt *WorkflowRuntime) Run(ctx context.Context, nodes []compiler.Node, edges
 		return RunResult{}, err
 	}
 
-	rt.bus.Emit(ctx, ManualEvent, events.PipelineEvent{Payload: map[string]any{}})
+	triggerPayload := map[string]any{}
+	if opt.Initiator != "" {
+		triggerPayload[initiatorEventKey] = opt.Initiator
+	}
+	rt.bus.Emit(ctx, ManualEvent, events.PipelineEvent{Payload: triggerPayload})
 
 	timeout := opt.Timeout
 	if timeout <= 0 {
@@ -399,6 +407,7 @@ func (rt *WorkflowRuntime) Run(ctx context.Context, nodes []compiler.Node, edges
 // ---------------------------------------------------------------------------
 
 func (rt *WorkflowRuntime) executePipeline(record *workflowRecord, triggerID string, evt events.PipelineEvent) RunResult {
+	initiator, _ := evt.Payload[initiatorEventKey].(string)
 	// P4-G5: strict-profile workflows refuse NEW runs while the safe-boot
 	// gate is closed (recovery/reconciliation unfinished, or strict host
 	// has not called BootComplete). Recovery re-executions and paused
@@ -480,14 +489,21 @@ func (rt *WorkflowRuntime) executePipeline(record *workflowRecord, triggerID str
 	wfHash := pipeline.WorkflowFingerprint(wf)
 	rt.mu.Lock()
 	rt.stores[runID] = st
-	rt.runMetas[runID] = &timeline.RunTimelineMeta{
+	meta := &timeline.RunTimelineMeta{
 		RunID:      runID,
 		PipelineID: def.ID,
 		StartTime:  time.Now().UnixMilli(),
 		Status:     timeline.StatusRecording,
 		DefHash:    wfHash,
 	}
+	if initiator != "" {
+		meta.Metadata = map[string]any{"initiator": initiator}
+	}
+	rt.runMetas[runID] = meta
 	rt.mu.Unlock()
+	if initiator != "" {
+		rt.logOperatorAction(context.Background(), runID, "start", initiator, "run initiated")
+	}
 
 	// The run's bus scopes under the root bus so all pipeline events bubble to
 	// the runtime bus (external subscribers and timeline recorder see them).
@@ -505,16 +521,23 @@ func (rt *WorkflowRuntime) executePipeline(record *workflowRecord, triggerID str
 		deadline = rt.clockFn().Add(rt.runDeadline)
 	}
 	factory := pipeline.NewFactory(def, pipeline.FactoryOptions{
-		Logger:       rt.logger,
-		ActionLog:    rt.actionLog,
-		RerunIndex:   rerunIndex,
-		RunEnv:       rt.env,
-		SecretLookup: rt.secretLookup(),
-		WorkflowHash: wfHash,
-		LogPolicy:    rt.logPolicy,
-		Classifier:   rt.classifier,
-		CrashHook:    rt.crashHook,
-		Deadline:     deadline,
+		Logger:             rt.logger,
+		ActionLog:          rt.actionLog,
+		RerunIndex:         rerunIndex,
+		RunEnv:             rt.env,
+		SecretLookup:       rt.secretLookup(),
+		WorkflowHash:       wfHash,
+		LogPolicy:          rt.logPolicy,
+		Classifier:         rt.classifier,
+		CrashHook:          rt.crashHook,
+		Deadline:           deadline,
+		Interceptors:       rt.interceptors,
+		Authorizer:         rt.authorizer,
+		RequireAuthorizer:  rt.requireAuthorizer,
+		Meters:             rt.meters,
+		BlobStore:          rt.blobStore,
+		BlobThresholdBytes: rt.blobThresholdBytes,
+		ChildLauncher:      rt.childLauncher,
 	})
 	runCtx := factory.Prepare(runID, st, bus)
 
@@ -547,6 +570,9 @@ func (rt *WorkflowRuntime) executePipeline(record *workflowRecord, triggerID str
 		}
 		if evt.Payload != nil {
 			for key, val := range evt.Payload {
+				if key == initiatorEventKey {
+					continue
+				}
 				state[key] = val
 			}
 		}

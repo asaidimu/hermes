@@ -13,6 +13,7 @@ import (
 	"github.com/asaidimu/hermes/pkg/actionlog"
 	"github.com/asaidimu/hermes/pkg/core"
 	"github.com/asaidimu/hermes/pkg/events"
+	"github.com/asaidimu/hermes/pkg/extension"
 	"github.com/asaidimu/hermes/pkg/store"
 
 	"go.uber.org/zap"
@@ -65,6 +66,12 @@ func ExecuteStageSteps(
 	// (the visit map is not safe for concurrent step goroutines to touch):
 	// every step of this visit derives its idempotency key from it.
 	stageVisit := controls.visit(pipelineID, stage.ID)
+
+	// PD-G6: dry runs write to a reserved namespace so normal run listings
+	// never see simulated entries and no real log is mutated.
+	if controls.dryRun() && actLog != nil {
+		actLog = &actionlog.NamespaceStore{Store: actLog, Prefix: "sim:"}
+	}
 
 	stageCtx := ctx
 	var cancel context.CancelFunc
@@ -150,10 +157,54 @@ func ExecuteStageSteps(
 			}
 		}
 
+		// --- Extension-point prologue (Phase E) ------------------------------
+		// Build the read-only view and run hooks/auth/meters only when a
+		// host configured them: the no-hook path keeps the original hot
+		// path (PE-G1's 2% overhead budget).
+		chain := controls.interceptors()
+		var view extension.StepView
+		var attrs extension.Annotations
+		var reservations []extension.Reservation
+		var readings map[string]int64
+		var stepErr error
+
+		if len(chain) > 0 || effectful {
+			var viewErr error
+			view, viewErr = stepViewFromStore(st, runID, pipelineID, stage, sID, step, key)
+			if viewErr != nil {
+				stepErr = core.NewSystemError(core.ErrCodeExecutionFailed,
+					fmt.Sprintf("step %s: state snapshot failed: %v", sID, viewErr)).WithCause(viewErr)
+			}
+		}
+		if stepErr == nil && len(chain) > 0 {
+			var beforeAttrs extension.Annotations
+			beforeAttrs, stepErr = invokeBeforeInterceptors(stageCtx, chain, view)
+			attrs = attrs.Merge(beforeAttrs)
+		}
+		if stepErr == nil && effectful {
+			authAttrs, decision, authErr := authorizeStep(stageCtx, controls, view, effectClass)
+			attrs = attrs.Merge(authAttrs)
+			if authErr != nil {
+				appendAuthDecision(stageCtx, actLog, runID, rerunIndex, pipelineID, stage.ID, sID, key, attrs, decision, authErr)
+				stepErr = authErr
+			}
+		}
+		if stepErr == nil && effectful {
+			var meterErr error
+			reservations, readings, meterErr = reserveMeters(stageCtx, controls, view)
+			if meterErr != nil {
+				appendAuthDecision(stageCtx, actLog, runID, rerunIndex, pipelineID, stage.ID, sID, key, attrs,
+					extension.AuthorizeResult{Decision: extension.Deny, Rule: "meter-limit"}, meterErr)
+				stepErr = meterErr
+			}
+		}
+
+		stepAttrs := map[string]string(attrs)
 		bus.Emit(stageCtx, "step:start", events.PipelineEvent{
 			RunID:      runID,
 			PipelineID: pipelineID,
 			Path:       stepPath,
+			Attributes: stepAttrs,
 			Payload: map[string]any{
 				"stepId":    sID,
 				"stepLabel": step.Label,
@@ -177,27 +228,32 @@ func ExecuteStageSteps(
 				StageID:    stage.ID,
 				StepID:     sID,
 				Payload:    payload,
+				Attributes: stepAttrs,
 			})
 		}
 
 		stepStart := time.Now()
 		var mutator store.Mutator
-		var stepErr error
 
 		// INV-4: a recorded outcome is never re-executed — on resume, replay
 		// or recovery. The recorded delta becomes the step's mutator; the
 		// action is never invoked. A FAILED outcome (Error set) permits one
 		// new attempt generation under the same key (P1-G8) and falls through
 		// to normal execution.
-		if priorOutcome != nil && priorOutcome.Error == "" {
+		if stepErr == nil && priorOutcome != nil && priorOutcome.Error == "" {
 			mutator, stepErr = deltaMutator(priorOutcome.Output)
 			if stepErr == nil {
+				// No new effect happened: reservations are returned, and
+				// After hooks still observe the visit (PE-G1).
+				releaseReservations(reservations)
+				attrs = attrs.Merge(invokeAfterInterceptors(stageCtx, chain, view, nil))
 				duration := time.Since(stepStart).Milliseconds()
 				bus.Emit(stageCtx, "step:success", events.PipelineEvent{
 					RunID:      runID,
 					PipelineID: pipelineID,
 					Path:       stepPath,
 					Duration:   duration,
+					Attributes: stepAttrs,
 					Payload: map[string]any{
 						"stepId":          sID,
 						"stepLabel":       step.Label,
@@ -225,12 +281,33 @@ func ExecuteStageSteps(
 		// and the snapshot copy.
 		pCtx := NewPipelineContext(runID, pipelineID, stage.ID, sID, stepPath, logger,
 			WithResourceResolver(resolver), WithRunEnv(runEnv), WithSecretLookup(secretLookup),
-			WithIdempotencyKey(key), WithActionLog(actLog))
+			WithIdempotencyKey(key), WithActionLog(actLog),
+			WithChildLauncher(controls.childLauncher()))
+
+		// PD-G6: a dry run never reaches the real action or writes a real
+		// intent. A declared stand-in produces the mutator; without one the
+		// effectful step is a no-op.
+		skipAction := false
+		if stepErr == nil && controls.dryRun() && effectful {
+			skipAction = true
+			if standIn := controls.standIn(step.NodeKind, effectClass.String()); standIn != nil {
+				var simState map[string]any
+				if st != nil {
+					_ = st.Read(func(s map[string]any) error {
+						simState = store.DeepCopyMap(s)
+						return nil
+					})
+				}
+				mutator, stepErr = standIn(stageCtx, pCtx, simState)
+			} else {
+				mutator = func(_ map[string]any) error { return nil }
+			}
+		}
 
 		// P1-G6 CP2 guard: an open intent from a prior life for a
 		// reconcilable/irreversible effect is never re-sent — park (INV-3).
 		// Retry-safe effects fall through and re-execute under the same key.
-		if effectful && priorOutcome == nil && priorIntent != nil && effectClass.ReconcilesOnUnknown() {
+		if stepErr == nil && effectful && priorOutcome == nil && priorIntent != nil && effectClass.ReconcilesOnUnknown() {
 			stepErr = &NeedsReconciliationError{
 				RunID:       runID,
 				PipelineID:  pipelineID,
@@ -241,7 +318,7 @@ func ExecuteStageSteps(
 				Cause: core.NewSystemError(core.ErrCodeNeedsReconciliation,
 					"open intent for key "+key+" — effect outcome unknown; refusing to re-send"),
 			}
-		} else if effectful && actLog != nil && priorIntent == nil {
+		} else if stepErr == nil && !skipAction && effectful && actLog != nil && priorIntent == nil {
 			// --- Intent write (INV-1/INV-6) ------------------------------------
 			controls.crash(CrashBeforeIntent)
 			intentPayload, _ := json.Marshal(map[string]any{
@@ -261,6 +338,8 @@ func ExecuteStageSteps(
 				StepID:         sID,
 				Payload:        intentPayload,
 				IdempotencyKey: key,
+				Attributes:     stepAttrs,
+				MeterReadings:  readings,
 			}); ierr != nil {
 				if controls.policy() == LogPolicyFailClosed {
 					// The effect does not happen (INV-6): fail the step before
@@ -279,7 +358,7 @@ func ExecuteStageSteps(
 		// intent append (fail-closed, INV-6) or an open-intent park (INV-3)
 		// must skip the action entirely. Attempt failures inside the loop
 		// continue naturally (the loop condition never inspects stepErr).
-		if stepErr == nil {
+		if !skipAction && stepErr == nil {
 			for attempt := 0; attempt <= retries; attempt++ {
 				if stageCtx.Err() != nil {
 					stepErr = stageCtx.Err()
@@ -373,13 +452,26 @@ func ExecuteStageSteps(
 			}
 		}
 
+		// After hooks observe the settled outcome but cannot change it
+		// (PE-G1). Their annotations join the same log/event attributes.
+		attrs = attrs.Merge(invokeAfterInterceptors(stageCtx, chain, view, stepErr))
+		stepAttrs = map[string]string(attrs)
+		if stepErr != nil {
+			releaseReservations(reservations)
+		} else {
+			commitReservations(reservations)
+		}
+		approvalPark, _ := AsNeedsApproval(stepErr)
+
 		duration := time.Since(stepStart).Milliseconds()
 		if stepErr != nil {
 			// A parked needs-reconciliation step keeps its intent OPEN (the
 			// outcome is unknown); every other effectful failure records a
 			// failed outcome so a later attempt generation may re-run under
-			// the same key (P1-G8) without resurrecting the park.
-			if effectful && actLog != nil && key != "" {
+			// the same key (P1-G8) without resurrecting the park. Approval
+			// parks write no outcome at all: no effect happened, so a later
+			// resume re-runs the authorizer before the action (PE-G2).
+			if effectful && actLog != nil && key != "" && approvalPark == nil {
 				if _, nr := AsNeedsReconciliation(stepErr); !nr {
 					payload, _ := json.Marshal(map[string]any{
 						"stepId":     sID,
@@ -399,11 +491,13 @@ func ExecuteStageSteps(
 						Error:          core.CauseMessage(stepErr),
 						Duration:       duration,
 						IdempotencyKey: key,
+						Attributes:     stepAttrs,
+						MeterReadings:  readings,
 					})
 				}
 			}
 			// Record the failure for every step (observability).
-			if actLog != nil {
+			if actLog != nil && approvalPark == nil {
 				payload, _ := json.Marshal(map[string]any{
 					"stepId":     sID,
 					"stepLabel":  step.Label,
@@ -421,7 +515,45 @@ func ExecuteStageSteps(
 					Payload:    payload,
 					Error:      stepErr.Error(),
 					Duration:   duration,
+					Attributes: stepAttrs,
 				})
+			}
+			if approvalPark != nil {
+				payload, _ := json.Marshal(map[string]any{
+					"stepId":   sID,
+					"rule":     approvalPark.Rule,
+					"reason":   approvalPark.Error(),
+					"decision": string(extension.NeedsApproval),
+				})
+				if actLog != nil {
+					_, _ = actLog.Append(stageCtx, actionlog.Entry{
+						RunID:          runID,
+						RerunIndex:     rerunIndex,
+						PipelineID:     pipelineID,
+						Kind:           actionlog.KindOperatorAction,
+						Type:           "step:needs-approval",
+						StageID:        stage.ID,
+						StepID:         sID,
+						Payload:        payload,
+						IdempotencyKey: key,
+						Attributes:     stepAttrs,
+					})
+				}
+				bus.Emit(stageCtx, "step:pause", events.PipelineEvent{
+					RunID:      runID,
+					PipelineID: pipelineID,
+					Path:       stepPath,
+					Duration:   duration,
+					Attributes: stepAttrs,
+					Payload: map[string]any{
+						"stepId": sID,
+						"rule":   approvalPark.Rule,
+					},
+				})
+				errsMu.Lock()
+				stepErrs = append(stepErrs, stepErr)
+				errsMu.Unlock()
+				return
 			}
 			bus.Emit(stageCtx, "step:failure", events.PipelineEvent{
 				RunID:      runID,
@@ -446,6 +578,7 @@ func ExecuteStageSteps(
 			PipelineID: pipelineID,
 			Path:       stepPath,
 			Duration:   duration,
+			Attributes: stepAttrs,
 			Payload: map[string]any{
 				"stepId":     sID,
 				"stepLabel":  step.Label,
@@ -461,6 +594,13 @@ func ExecuteStageSteps(
 			if mutator != nil {
 				delta := computeStateDelta(st, mutator)
 				if delta != nil {
+					var offloaded bool
+					delta, offloaded = offloadDelta(stageCtx, controls.blobStore(), controls.blobThreshold(), key, delta)
+					if offloaded {
+						// Bounded state: the committed mutator keeps the same
+						// scoped diff but stores references, not payloads.
+						mutator = deltaMutatorFromMap(delta)
+					}
 					output, _ = json.Marshal(delta)
 				}
 			}
@@ -481,6 +621,8 @@ func ExecuteStageSteps(
 				Output:         output,
 				Duration:       duration,
 				IdempotencyKey: key,
+				Attributes:     stepAttrs,
+				MeterReadings:  readings,
 			})
 			controls.crash(CrashAfterOutcome)
 			if oerr != nil {
@@ -529,6 +671,13 @@ func ExecuteStageSteps(
 				// to a temporary copy of the current state.
 				delta := computeStateDelta(st, mutator)
 				if delta != nil {
+					var offloaded bool
+					delta, offloaded = offloadDelta(stageCtx, controls.blobStore(), controls.blobThreshold(), key, delta)
+					if offloaded {
+						// Bounded state: the committed mutator keeps the same
+						// scoped diff but stores references, not payloads.
+						mutator = deltaMutatorFromMap(delta)
+					}
 					output, _ = json.Marshal(delta)
 				}
 			}
@@ -548,6 +697,7 @@ func ExecuteStageSteps(
 				Payload:    payload,
 				Output:     output,
 				Duration:   duration,
+				Attributes: stepAttrs,
 			})
 		}
 
@@ -576,8 +726,13 @@ func ExecuteStageSteps(
 		wg.Wait()
 	}
 
-	// A needs-reconciliation park outranks the aggregate: the run's status
-	// depends on the typed error surviving the stage boundary (P1-G1/P1-G5).
+	// Typed parks outrank the aggregate: the run's status depends on the
+	// error surviving the stage boundary (P1-G1/P1-G5, PE-G2).
+	for _, e := range stepErrs {
+		if na, ok := AsNeedsApproval(e); ok {
+			return na
+		}
+	}
 	for _, e := range stepErrs {
 		if nr, ok := AsNeedsReconciliation(e); ok {
 			return nr

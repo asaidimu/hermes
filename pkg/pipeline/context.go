@@ -382,6 +382,9 @@ func (r *RunContextImpl) Run(ctx context.Context) (PipelineRunResult, error) {
 				err := ExecuteStageSteps(runCtx, r.runID, r.definition.ID, stage, pipePath, r.store, r.eventBus, r.logger, currentStepID, r.resourceResolver, r.runEnv, r.secretLookup, r.actionLog, r.rerunIndex, r.controls)
 				currentStepID = "" // reset step resume targeting after first stage
 				if err != nil {
+					if na, ok := AsNeedsApproval(err); ok {
+						return r.pauseForApproval(ctx, pipePath, stage, stageStart, startTime, na)
+					}
 					return r.failStage(ctx, pipePath, stage, stageStart, startTime, err)
 				}
 			}
@@ -712,6 +715,94 @@ func (r *RunContextImpl) Run(ctx context.Context) (PipelineRunResult, error) {
 		FinalState: finalState,
 	}, nil
 
+}
+
+// pauseForApproval converts a pre-effect needs-approval park into a normal
+// durable pause (spec PE-G2). The checkpoint restarts at the same step: no
+// effect happened, so resume re-runs the authorizer before the action. The
+// rule label is recorded on the checkpoint's WaitForEvent so operators and
+// recovery can see why the run parked.
+func (r *RunContextImpl) pauseForApproval(
+	ctx context.Context,
+	pipePath events.EventPath,
+	stage Stage,
+	stageStart, runStart time.Time,
+	na *NeedsApprovalError,
+) (PipelineRunResult, error) {
+	ckpt := PipelineCheckpoint{
+		RunID:              r.runID,
+		PipelineID:         r.definition.ID,
+		PausedAtStageID:    stage.ID,
+		PausedAtStageLabel: stage.Label,
+		ResumeAt: EntryAddress{
+			Stage: stage.ID,
+			Step:  na.StepID,
+		},
+		WaitForEvent: "approval:" + na.Rule,
+	}
+	if err := r.store.Update(ctx, func(state map[string]any) error {
+		return WriteCheckpoint(state, ckpt)
+	}); err != nil {
+		failErr := core.NewSystemError(core.ErrCodeExecutionFailed,
+			"failed to persist approval checkpoint").WithCause(err)
+		if r.logger != nil {
+			r.logger.Error("pipeline: failed to persist approval checkpoint", "runId", r.runID, "error", err)
+		}
+		r.appendLog(ctx, actionlog.Entry{
+			RunID:    r.runID,
+			Kind:     actionlog.KindPipelineFailed,
+			Type:     "pipeline:failure",
+			Error:    core.CauseMessage(failErr),
+			Duration: time.Since(runStart).Milliseconds(),
+		})
+		return PipelineRunResult{
+			Status:     "failed",
+			RunID:      r.runID,
+			PipelineID: r.definition.ID,
+			FinalState: stateSnapshot(r.store),
+			Error:      failErr,
+		}, failErr
+	}
+	r.syncStateMilestone(ctx)
+	if r.actionLog != nil {
+		ckptJSON, _ := json.Marshal(ckpt)
+		_, _ = r.actionLog.Append(ctx, actionlog.Entry{
+			RunID:      r.runID,
+			RerunIndex: r.rerunIndex,
+			PipelineID: r.definition.ID,
+			Kind:       actionlog.KindCheckpoint,
+			Type:       "pipeline:pause",
+			StageID:    stage.ID,
+			StepID:     na.StepID,
+			Output:     ckptJSON,
+			DefHash:    r.wfHash,
+			Attributes: map[string]string{
+				"auth.rule":    na.Rule,
+				"pause.reason": "needs-approval",
+			},
+		})
+	}
+	r.eventBus.Emit(ctx, "pipeline:pause", events.PipelineEvent{
+		RunID:      r.runID,
+		PipelineID: r.definition.ID,
+		Path:       pipePath.Append("stage", stage.ID, stage.Label),
+		Duration:   time.Since(stageStart).Milliseconds(),
+		Payload: map[string]any{
+			"pausedAtStageId": stage.ID,
+			"resumeAtStageId": stage.ID,
+			"resumeAtStepId":  na.StepID,
+			"reason":          "needs-approval",
+			"rule":            na.Rule,
+		},
+	})
+	return PipelineRunResult{
+		Status:       StatusPaused,
+		RunID:        r.runID,
+		PipelineID:   r.definition.ID,
+		FinalState:   stateSnapshot(r.store),
+		Checkpoint:   &ckpt,
+		WaitForEvent: ckpt.WaitForEvent,
+	}, nil
 }
 
 // failStage emits stage:failure + pipeline:failure and returns the failed run result.

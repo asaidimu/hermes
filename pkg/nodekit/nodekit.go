@@ -85,6 +85,11 @@ type NodeRunContext struct {
 	// operation instead of failing blindly. Nil when the kind declares
 	// none.
 	Reconciler NodeReconciler
+	// LaunchChild starts a dynamic child run through the host-supplied
+	// launcher (spec PE-G6). Nil when the host has not configured one. The
+	// launcher is already bound to this step's parent context, so nodes
+	// supply only the child definition.
+	LaunchChild func(ctx context.Context, def pipeline.PipelineDefinition) (pipeline.PipelineRunResult, error)
 }
 
 // NodeRunner executes step logic for an executable node.
@@ -324,7 +329,7 @@ func BuildStep(nodeID string, def NodeDefinition, config map[string]any, resourc
 			if err != nil {
 				return nil, err
 			}
-			return def.Run(ctx, NodeRunContext{
+			nCtx := NodeRunContext{
 				NodeID:         nodeID,
 				RunID:          pcxt.RunID(),
 				Config:         cfg,
@@ -334,7 +339,13 @@ func BuildStep(nodeID string, def NodeDefinition, config map[string]any, resourc
 				Secret:         pcxt.ResolveSecret,
 				Logger:         pcxt.Logger(),
 				IdempotencyKey: pcxt.IdempotencyKey(),
-			})
+			}
+			if launcher := pcxt.ChildRuns(); launcher != nil {
+				nCtx.LaunchChild = func(ctx context.Context, def pipeline.PipelineDefinition) (pipeline.PipelineRunResult, error) {
+					return launcher.Launch(ctx, pcxt, def)
+				}
+			}
+			return def.Run(ctx, nCtx)
 		},
 	}
 }

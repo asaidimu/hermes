@@ -51,6 +51,9 @@ type PipelineEvent struct {
 	Timestamp  int64          `json:"timestamp"`          // Epoch ms
 	Duration   int64          `json:"duration,omitempty"` // ms
 	Payload    map[string]any `json:"payload,omitempty"`
+	// Attributes (spec PE-G5) carries small typed key-value records from
+	// nodes and hooks. The bus forwards them verbatim; no interpretation.
+	Attributes map[string]string `json:"attrs,omitempty"`
 }
 
 // EventHandler is a callback for pipeline events.

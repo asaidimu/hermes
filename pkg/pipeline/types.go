@@ -34,6 +34,8 @@ type PipelineContext struct {
 	// actionLog exposes the run's log read-only (by contract) to step
 	// actions that need to observe their own bracket (spy nodes, gates).
 	actionLog actionlog.Store
+	// childLauncher is the host-supplied dynamic child-run seam (PE-G6).
+	childLauncher ChildRunLauncher
 }
 
 func (c *PipelineContext) RunID() string              { return c.runID }
@@ -52,6 +54,10 @@ func (c *PipelineContext) IdempotencyKey() string { return c.idempotencyKey }
 // step actions may inspect entries (their own bracket, prior outcomes) but
 // must not append. Nil when logging is disabled.
 func (c *PipelineContext) ActionLog() actionlog.Store { return c.actionLog }
+
+// ChildRuns returns the configured dynamic child-run launcher, or nil when
+// the host has not supplied one (spec PE-G6).
+func (c *PipelineContext) ChildRuns() ChildRunLauncher { return c.childLauncher }
 
 func (c *PipelineContext) ResolveResource(key string) (any, bool) {
 	if c.resourceResolver != nil {
@@ -102,6 +108,12 @@ func WithActionLog(log actionlog.Store) func(*PipelineContext) {
 	return func(c *PipelineContext) { c.actionLog = log }
 }
 
+// WithChildLauncher attaches the host-supplied dynamic child-run seam to a
+// step context (spec PE-G6).
+func WithChildLauncher(l ChildRunLauncher) func(*PipelineContext) {
+	return func(c *PipelineContext) { c.childLauncher = l }
+}
+
 func NewPipelineContext(runID, pipelineID, stageID, stepID string, path events.EventPath, logger *zap.SugaredLogger, opts ...func(*PipelineContext)) *PipelineContext {
 	c := &PipelineContext{
 		runID:      runID,
@@ -125,6 +137,25 @@ func NewReplayContext() *PipelineContext {
 	return &PipelineContext{
 		logger: zap.NewNop().Sugar(),
 	}
+}
+
+// EffectStandIn replaces an effectful step's action during a dry run
+// (spec PD-G6). It receives the same read-only state view and returns a
+// mutator, but must not touch external systems.
+type EffectStandIn func(ctx context.Context, pcxt *PipelineContext, state map[string]any) (store.Mutator, error)
+
+// ChildRunLauncher starts a dynamic child run from a step (spec PE-G6).
+// Implementations live above the engine: they decide which definition to
+// run, enforce depth/count limits through meters, and record lineage.
+type ChildRunLauncher interface {
+	Launch(ctx context.Context, parent *PipelineContext, def PipelineDefinition) (PipelineRunResult, error)
+}
+
+// ChildRunLauncherFunc adapts a function to ChildRunLauncher.
+type ChildRunLauncherFunc func(ctx context.Context, parent *PipelineContext, def PipelineDefinition) (PipelineRunResult, error)
+
+func (f ChildRunLauncherFunc) Launch(ctx context.Context, parent *PipelineContext, def PipelineDefinition) (PipelineRunResult, error) {
+	return f(ctx, parent, def)
 }
 
 // StepAction executes user logic against a read-only view of the run state

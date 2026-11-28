@@ -137,16 +137,25 @@ func ExecuteSubPipelines(
 			}
 
 			childFactory := NewFactory(childDef, FactoryOptions{
-				RunEnv:           runEnv,
-				SecretLookup:     secretLookup,
-				Logger:           logger,
-				ActionLog:        actLog,
-				RerunIndex:       rerunIndex,
-				ResourceResolver: resolver,
-				WorkflowHash:     wfHash,
-				LogPolicy:        controls.policy(),
-				Classifier:       controls.classifierOrNil(),
-				CrashHook:        controls.crashHookOrNil(),
+				RunEnv:             runEnv,
+				SecretLookup:       secretLookup,
+				Logger:             logger,
+				ActionLog:          actLog,
+				RerunIndex:         rerunIndex,
+				ResourceResolver:   resolver,
+				WorkflowHash:       wfHash,
+				LogPolicy:          controls.policy(),
+				Classifier:         controls.classifierOrNil(),
+				CrashHook:          controls.crashHookOrNil(),
+				Interceptors:       controls.interceptors(),
+				Authorizer:         controls.authorizer(),
+				RequireAuthorizer:  controls.requireAuthorizer(),
+				Meters:             controls.meters(),
+				BlobStore:          controls.blobStore(),
+				BlobThresholdBytes: controls.blobThreshold(),
+				ChildLauncher:      controls.childLauncher(),
+				DryRun:             controls.dryRun(),
+				StandIns:           controls.standIns(),
 			})
 
 			var childRunContext *RunContextImpl

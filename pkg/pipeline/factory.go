@@ -8,6 +8,7 @@ import (
 	"github.com/asaidimu/hermes/pkg/actionlog"
 	"github.com/asaidimu/hermes/pkg/core"
 	"github.com/asaidimu/hermes/pkg/events"
+	"github.com/asaidimu/hermes/pkg/extension"
 	"github.com/asaidimu/hermes/pkg/store"
 	"github.com/google/uuid"
 
@@ -67,6 +68,19 @@ type FactoryOptions struct {
 	// after the deadline); checkpoints persist it so a paused run past
 	// its deadline is never resumed.
 	Deadline time.Time
+
+	// Phase E extension seams. These are copied verbatim into every run
+	// context's StepControls; the engine enforces only the outcomes.
+	Interceptors       []extension.Interceptor
+	Authorizer         extension.Authorizer
+	RequireAuthorizer  bool
+	Meters             *extension.Registry
+	BlobStore          extension.BlobStore
+	BlobThresholdBytes int
+	ChildLauncher      ChildRunLauncher
+	// DryRun and StandIns are Phase D's simulation seam (PD-G6).
+	DryRun   bool
+	StandIns map[string]EffectStandIn
 }
 
 // RebuildFunc performs event-sourced recovery: it receives the run's root
@@ -138,10 +152,19 @@ func (f *PipelineFactory) wireRunContext(rc *RunContextImpl) {
 	rc.runEnv = f.options.RunEnv
 	rc.secretLookup = f.options.SecretLookup
 	rc.controls = &StepControls{
-		LogPolicy:  f.options.LogPolicy,
-		Classifier: f.options.Classifier,
-		CrashHook:  f.options.CrashHook,
-		Visit:      func(pipelineID, stageID string) int { return rc.visitCount(pipelineID, stageID) },
+		LogPolicy:          f.options.LogPolicy,
+		Classifier:         f.options.Classifier,
+		CrashHook:          f.options.CrashHook,
+		Visit:              func(pipelineID, stageID string) int { return rc.visitCount(pipelineID, stageID) },
+		Interceptors:       f.options.Interceptors,
+		Authorizer:         f.options.Authorizer,
+		RequireAuthorizer:  f.options.RequireAuthorizer,
+		Meters:             f.options.Meters,
+		BlobStore:          f.options.BlobStore,
+		BlobThresholdBytes: f.options.BlobThresholdBytes,
+		ChildLauncher:      f.options.ChildLauncher,
+		DryRun:             f.options.DryRun,
+		StandIns:           f.options.StandIns,
 	}
 	rc.deadline = f.options.Deadline
 }

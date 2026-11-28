@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"sync"
+
+	"github.com/asaidimu/hermes/pkg/extension"
 )
 
 // SyntheticMeter is a meter with scripted per-call costs in abstract
@@ -11,7 +13,7 @@ import (
 // limit gates can assert that committed use never exceeds the limit and
 // that failed steps release their reservations.
 type SyntheticMeter struct {
-	Name string
+	meterName string
 
 	mu sync.Mutex
 	// ScriptedCosts are consumed one per Record call; exhausted -> Cost.
@@ -34,7 +36,17 @@ type SyntheticMeter struct {
 
 // NewSyntheticMeter builds a meter with the given per-call cost script.
 func NewSyntheticMeter(name string, costs []int64, limit int64) *SyntheticMeter {
-	return &SyntheticMeter{Name: name, ScriptedCosts: append([]int64(nil), costs...), Limit: limit}
+	return &SyntheticMeter{meterName: name, ScriptedCosts: append([]int64(nil), costs...), Limit: limit}
+}
+
+// Name implements extension.Meter. The old exported Name field became
+// unexported so the fixture can satisfy the interface without an awkward
+// adapter name; construction still goes through NewSyntheticMeter.
+func (m *SyntheticMeter) Name() string {
+	if m == nil || m.meterName == "" {
+		return "synthetic"
+	}
+	return m.meterName
 }
 
 // nextCost returns the cost of the next call.
@@ -60,11 +72,54 @@ func (m *SyntheticMeter) Record(ctx context.Context, label string) (int64, error
 		if m.OnRefuse != nil {
 			m.OnRefuse(units)
 		}
-		return 0, fmt.Errorf("meter %s: reservation of %d units would exceed limit %d", m.Name, units, m.Limit)
+		return 0, fmt.Errorf("meter %s: reservation of %d units would exceed limit %d", m.Name(), units, m.Limit)
 	}
 	m.Reserved += units
 	return units, nil
 }
+
+// Reserve implements extension.Meter. Scripted costs still take precedence
+// (one per call); otherwise the engine-supplied units are reserved. The
+// returned reservation settles exactly once and is safe for concurrent use.
+func (m *SyntheticMeter) Reserve(_ context.Context, _ extension.Scope, units int64) (extension.Reservation, error) {
+	m.mu.Lock()
+	m.Calls++
+	requested := units
+	if len(m.ScriptedCosts) > 0 {
+		requested = m.nextCost()
+	}
+	if m.Limit > 0 && m.Reserved+requested > m.Limit {
+		m.Refused++
+		if m.OnRefuse != nil {
+			m.OnRefuse(requested)
+		}
+		m.mu.Unlock()
+		return nil, fmt.Errorf("meter %s: reservation of %d units would exceed limit %d", m.Name(), requested, m.Limit)
+	}
+	m.Reserved += requested
+	m.mu.Unlock()
+	return &syntheticReservation{meter: m, units: requested}, nil
+}
+
+type syntheticReservation struct {
+	meter *SyntheticMeter
+	units int64
+	once  sync.Once
+}
+
+func (r *syntheticReservation) Commit() error {
+	var err error
+	r.once.Do(func() { r.meter.Commit(r.units) })
+	return err
+}
+
+func (r *syntheticReservation) Release() error {
+	var err error
+	r.once.Do(func() { r.meter.Release(r.units) })
+	return err
+}
+
+func (r *syntheticReservation) Units() int64 { return r.units }
 
 // Commit finalizes a reservation: reserved units become committed use.
 func (m *SyntheticMeter) Commit(units int64) {
@@ -146,6 +201,18 @@ func (a *ScriptedAuthorizer) Seen() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append([]string(nil), a.seen...)
+}
+
+// Authorize implements extension.Authorizer. The subject is the stable,
+// engine-derived description of the step; scripted decisions stay keyed by
+// that subject and the engine never interprets the rule label.
+func (a *ScriptedAuthorizer) Authorize(ctx context.Context, view extension.StepView) extension.AuthorizeResult {
+	d := a.Decide(ctx, extension.Description(view))
+	return extension.AuthorizeResult{
+		Decision: extension.Decision(d.Decision),
+		Rule:     d.Rule,
+		Message:  d.Message,
+	}
 }
 
 // BlobHandle is one stored payload in the FakeBlobStore.

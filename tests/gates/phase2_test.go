@@ -408,6 +408,10 @@ func TestGate_P2_G4_StrictDriftDefault(t *testing.T) {
 			EventSource:   runtime.NewManualEventSource(),
 			StrictProfile: true,
 		})
+		// P4-G5: strict runtimes start with the safe-boot gate closed.
+		// This gate is about drift policy, so acknowledge boot before
+		// triggering the run that should pause.
+		rt.BootComplete(false)
 		defer rt.Shutdown(context.Background())
 		// The strict-profile drift path: run to a pause, edit the
 		// definition, re-register, resume.

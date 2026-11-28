@@ -132,6 +132,10 @@ type Entry struct {
 	// without interpreting them; size-limited at Append (see
 	// MaxAttributeBytes).
 	Attributes map[string]string `json:"attrs,omitempty"`
+	// MeterReadings (spec PE-G3): the units reserved by each named meter
+	// for the step that produced this entry. Recorded verbatim; the
+	// engine enforces limits through the meter, never by reading these.
+	MeterReadings map[string]int64 `json:"meters,omitempty"`
 	// Hash / PrevHash (spec P4-G2): the tamper-evident chain. Hash is the
 	// SHA-256 of the entry's canonical form chained onto PrevHash; the
 	// chain continues across rerun attempts (the first entry of attempt N
@@ -250,6 +254,54 @@ type UsageReporter interface {
 // entries anyway). The fold snapshots of pruned runs go with them.
 type LogPruner interface {
 	PruneRuns(ctx context.Context, olderThan time.Time) (int, error)
+}
+
+// NamespaceStore is a Store decorator that isolates a run's entries under a
+// reserved prefix (spec PD-G6: dry runs write to a separate log namespace).
+// The underlying store is unchanged; normal run listings query the original
+// run ID and therefore never see simulated entries.
+type NamespaceStore struct {
+	Store
+	Prefix string
+}
+
+func (n *NamespaceStore) key(runID string) string {
+	if n == nil || n.Prefix == "" || runID == "" {
+		return runID
+	}
+	return n.Prefix + runID
+}
+
+func (n *NamespaceStore) Append(ctx context.Context, entry Entry) (uint64, error) {
+	entry.RunID = n.key(entry.RunID)
+	return n.Store.Append(ctx, entry)
+}
+
+func (n *NamespaceStore) All(ctx context.Context, runID string, rerunIndex int) ([]Entry, error) {
+	return n.Store.All(ctx, n.key(runID), rerunIndex)
+}
+
+func (n *NamespaceStore) ByStepID(ctx context.Context, runID string, rerunIndex int, stepID string) ([]Entry, error) {
+	return n.Store.ByStepID(ctx, n.key(runID), rerunIndex, stepID)
+}
+
+func (n *NamespaceStore) LastByStageID(ctx context.Context, runID string, rerunIndex int, stageID string) (*Entry, error) {
+	return n.Store.LastByStageID(ctx, n.key(runID), rerunIndex, stageID)
+}
+
+func (n *NamespaceStore) Count(ctx context.Context, runID string, rerunIndex int) (uint64, error) {
+	return n.Store.Count(ctx, n.key(runID), rerunIndex)
+}
+
+func (n *NamespaceStore) LatestRerunIndex(ctx context.Context, runID string) (int, error) {
+	return n.Store.LatestRerunIndex(ctx, n.key(runID))
+}
+
+func (n *NamespaceStore) ByAttribute(ctx context.Context, runID string, rerunIndex int, key, value string) ([]Entry, error) {
+	if reader, ok := n.Store.(AttributeReader); ok {
+		return reader.ByAttribute(ctx, n.key(runID), rerunIndex, key, value)
+	}
+	return QueryByAttribute(ctx, n.Store, n.key(runID), rerunIndex, key, value)
 }
 
 // MemoryActionLog is an in-memory Store implementation for testing and

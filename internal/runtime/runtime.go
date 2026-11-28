@@ -41,6 +41,7 @@ import (
 
 	"github.com/asaidimu/hermes/pkg/actionlog"
 	"github.com/asaidimu/hermes/pkg/events"
+	"github.com/asaidimu/hermes/pkg/extension"
 	"github.com/asaidimu/hermes/pkg/pipeline"
 	"github.com/asaidimu/hermes/pkg/scheduler"
 	"github.com/asaidimu/hermes/pkg/store"
@@ -63,6 +64,11 @@ const (
 	ManualEvent = "__manual__"
 	AbortEvent  = "run:abort"
 )
+
+// ResumeAuthorizer decides whether actor may resume runID (spec P4-G6).
+// rule is recorded verbatim on the refusal; allow=false refuses the resume
+// before any paused state is consumed.
+type ResumeAuthorizer func(ctx context.Context, runID, actor string) (allow bool, rule, reason string)
 
 // Options configures a WorkflowRuntime.
 type Options struct {
@@ -192,6 +198,25 @@ type Options struct {
 	// CrashHook (spec P1-G6) is invoked at the six crash points of the
 	// effectful step path. Test infrastructure only; nil in production.
 	CrashHook func(point string)
+
+	// Phase E extension seams (spec PE-G1..G4/G6). Every factory the
+	// runtime prepares copies these into StepControls. The engine enforces
+	// only the outcomes; all policy/rule content lives in the host.
+	Interceptors       []extension.Interceptor
+	Authorizer         extension.Authorizer
+	RequireAuthorizer  bool
+	Meters             *extension.Registry
+	BlobStore          extension.BlobStore
+	BlobThresholdBytes int
+	ChildLauncher      pipeline.ChildRunLauncher
+	// ResumeAuthorizer (spec P4-G6) decides whether actor may resume runID.
+	// Nil means no actor check; actor/reason are always logged by
+	// ResumeWithActor.
+	ResumeAuthorizer ResumeAuthorizer
+	// RefuseInitiatorResume refuses a resume whose actor equals the run's
+	// recorded initiator (separation-of-duties policy, P4-G6).
+	RefuseInitiatorResume bool
+
 	// TriggerDedupe (spec P1-G9) records durable claims for triggers that
 	// declare an idempotency business key. Nil: no dedupe (legacy).
 	TriggerDedupe DedupeStore
@@ -300,6 +325,10 @@ type RunResult struct {
 
 // RunOptions configures a Run(nodes, edges) invocation.
 type RunOptions struct {
+	// Initiator is the stable identity of the caller that started the run
+	// (spec P4-G6). It is recorded in the run's metadata and action log so
+	// a later actor-aware resume can enforce separation of duties.
+	Initiator  string
 	OnPrepare  func(*RunHandle) error
 	OnComplete func(RunResult)
 	OnPause    func(RunResult)
@@ -376,6 +405,17 @@ type WorkflowRuntime struct {
 	logPolicy  string
 	classifier pipeline.Classifier
 	crashHook  func(point string)
+	// Phase E seams mirror their Options (spec PE-G1..G4/G6).
+	interceptors       []extension.Interceptor
+	authorizer         extension.Authorizer
+	requireAuthorizer  bool
+	meters             *extension.Registry
+	blobStore          extension.BlobStore
+	blobThresholdBytes int
+	childLauncher      pipeline.ChildRunLauncher
+	// P4-G6 resume identity policy.
+	resumeAuthorizer      ResumeAuthorizer
+	refuseInitiatorResume bool
 	// triggerDedupe + dedupeWindow mirror Options.TriggerDedupe.
 	triggerDedupe DedupeStore
 	dedupeWindow  time.Duration
@@ -532,6 +572,15 @@ func NewWorkflowRuntime(opts Options) *WorkflowRuntime {
 		logPolicy:              pipeline.NormalizeLogPolicy(opts.LogFailurePolicy),
 		classifier:             opts.ErrorClassifier,
 		crashHook:              opts.CrashHook,
+		interceptors:           opts.Interceptors,
+		authorizer:             opts.Authorizer,
+		requireAuthorizer:      opts.RequireAuthorizer,
+		meters:                 opts.Meters,
+		blobStore:              opts.BlobStore,
+		blobThresholdBytes:     opts.BlobThresholdBytes,
+		childLauncher:          opts.ChildLauncher,
+		resumeAuthorizer:       opts.ResumeAuthorizer,
+		refuseInitiatorResume:  opts.RefuseInitiatorResume,
 		triggerDedupe:          opts.TriggerDedupe,
 		dedupeWindow:           opts.TriggerDedupeWindow,
 		inbox:                  opts.Inbox,

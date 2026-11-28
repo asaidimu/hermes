@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+
+	"github.com/asaidimu/hermes/pkg/core"
 )
 
 // ---------------------------------------------------------------------------
@@ -46,7 +48,8 @@ func validateAttributes(attrs map[string]string) error {
 	}
 	b, err := json.Marshal(attrs)
 	if err != nil {
-		return fmt.Errorf("action log entry rejected: attributes are not serializable: %w", err)
+		return core.NewSystemError(core.ErrCodeAttributeLimit,
+			fmt.Sprintf("action log entry rejected: attributes are not serializable: %v", err))
 	}
 	if len(b) > MaxAttributeBytes {
 		// Name the largest attribute so the caller knows what to trim.
@@ -58,9 +61,50 @@ func validateAttributes(attrs map[string]string) error {
 				largest = k
 			}
 		}
-		return fmt.Errorf("action log entry rejected: attributes exceed the %d-byte limit (largest key %q contributes %d bytes)", MaxAttributeBytes, largest, largestLen)
+		return core.NewSystemError(core.ErrCodeAttributeLimit,
+			fmt.Sprintf("action log entry rejected: attributes exceed the %d-byte limit (largest key %q contributes %d bytes)",
+				MaxAttributeBytes, largest, largestLen))
 	}
 	return nil
+}
+
+// AttributeReader is an optional Store capability for querying entries by a
+// typed attribute (spec PE-G5). The engine records and indexes attributes
+// without interpreting their values.
+type AttributeReader interface {
+	ByAttribute(ctx context.Context, runID string, rerunIndex int, key, value string) ([]Entry, error)
+}
+
+// QueryByAttribute is a backend-agnostic implementation for stores whose
+// persistence layer has no native attribute index yet. Stores may override
+// it with a native query; the observable contract is identical.
+func QueryByAttribute(ctx context.Context, s Store, runID string, rerunIndex int, key, value string) ([]Entry, error) {
+	if s == nil {
+		return nil, nil
+	}
+	entries, err := s.All(ctx, runID, rerunIndex)
+	if err != nil {
+		return nil, err
+	}
+	var out []Entry
+	for _, e := range entries {
+		if e.Attributes[key] == value {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+// ByAttribute implements AttributeReader for the in-memory log.
+func (m *MemoryActionLog) ByAttribute(ctx context.Context, runID string, rerunIndex int, key, value string) ([]Entry, error) {
+	return QueryByAttribute(ctx, m, runID, rerunIndex, key, value)
+}
+
+// ByAttribute implements AttributeReader for the durable log. Attribute
+// indexes are intentionally not added to the schema: PE-G5 keeps the engine
+// generic, so the query filters the run's entries in memory.
+func (a *AnansiStore) ByAttribute(ctx context.Context, runID string, rerunIndex int, key, value string) ([]Entry, error) {
+	return QueryByAttribute(ctx, a, runID, rerunIndex, key, value)
 }
 
 // stitchedEntries reads a run's full history in stitched order: attempts

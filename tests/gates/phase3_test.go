@@ -2,6 +2,7 @@ package gates
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -274,6 +275,134 @@ func TestGate_P3_G4_CircuitBreaker(t *testing.T) {
 	bs.RecordFailure("fx-provider-a")
 	require.Equal(t, circuit.StateOpen, bs.State("fx-provider-a"), "a failed probe re-opens")
 	require.ErrorIs(t, bs.Allow("fx-provider-a"), circuit.ErrOpen)
+}
+
+// ---------------------------------------------------------------------------
+// P3-G5: recovery honours the global cap
+// ---------------------------------------------------------------------------
+
+func TestGate_P3_G5_RecoveryGlobalCap(t *testing.T) {
+	const (
+		runCount  = 100
+		maxActive = 5
+	)
+	setProvider(fixtures.NewFakeProvider())
+	defer setProvider(nil)
+
+	dir, cleanup, err := fixtures.TempDir("gate-p3g5")
+	require.NoError(t, err)
+	defer cleanup()
+	log1, closeLog1, err := fixtures.OpenDurableLog(dir)
+	require.NoError(t, err)
+
+	// The recovered runs' forward work is this pure hold stage. It records
+	// true segment concurrency: a run cannot be inside the stage without
+	// holding its global gate slot.
+	var active, peak atomic.Int64
+	effectDef, _ := nodekit.Get("fx-effect")
+	wf := fixtures.BuildSimpleWorkflow("wf-p3g5", "trigger:manual:Run", []pipeline.Stage{
+		{
+			ID: "stage:fx", Label: "Fx",
+			Steps: map[string]pipeline.Step{"fx-1": nodekit.BuildStep("fx-1", effectDef, map[string]any{}, nil)},
+		},
+		{
+			ID: "stage:hold", Label: "Hold",
+			Steps: map[string]pipeline.Step{
+				"hold-1": {
+					ID: "hold-1", Label: "Hold", Effect: int(pipeline.EffectPure),
+					Action: func(ctx context.Context, pcxt *pipeline.PipelineContext, state map[string]any) (store.Mutator, error) {
+						cur := active.Add(1)
+						defer active.Add(-1)
+						for {
+							old := peak.Load()
+							if cur <= old || peak.CompareAndSwap(old, cur) {
+								break
+							}
+						}
+						time.Sleep(8 * time.Millisecond)
+						return func(state map[string]any) error {
+							state["afterDone"] = true
+							return nil
+						}, nil
+					},
+				},
+			},
+		},
+	})
+
+	// Start 100 runs and kill each one after its first stage completed but
+	// before routing: every run is recoverable, in-flight, and has forward
+	// work for the restarted runtime.
+	injector := fixtures.NewCrashInjector()
+	rt1 := runtime.NewWorkflowRuntime(runtime.Options{
+		ActionLog:   log1,
+		EventSource: runtime.NewManualEventSource(),
+		CrashHook: func(point string) {
+			if point == fixtures.CPAfterStageDone {
+				injector.Hook(point)
+			}
+		},
+	})
+	require.NoError(t, rt1.Register(wf, runtime.RegisterOptions{
+		Mode: runtime.Mode{Type: "transient", Concurrency: runCount},
+	}))
+	for i := 0; i < runCount; i++ {
+		rt1.Bus().Emit(context.Background(), runtime.ManualEvent,
+			events.PipelineEvent{Payload: map[string]any{"fx-index": i}})
+	}
+	require.Eventually(t, func() bool {
+		return len(injector.Hits()) >= runCount
+	}, 30*time.Second, 10*time.Millisecond, "all %d runs must reach the crash point", runCount)
+	closeLog1()
+
+	// Restart over the same durable log with a global cap of five. Recovery
+	// stages all 100 resumes at registration; the cap must admit at most
+	// five segments at once, and no run may be left recording forever.
+	log2, closeLog2, err := fixtures.OpenDurableLog(dir)
+	require.NoError(t, err)
+	defer closeLog2()
+	rt2 := runtime.NewWorkflowRuntime(runtime.Options{
+		ActionLog:     log2,
+		EventSource:   runtime.NewManualEventSource(),
+		MaxActiveRuns: maxActive,
+	})
+	defer rt2.Shutdown(context.Background())
+	require.NoError(t, rt2.Register(wf, runtime.RegisterOptions{
+		Mode: runtime.Mode{Type: "transient", Concurrency: runCount},
+	}))
+
+	settled := map[string]bool{
+		"complete":                         true,
+		"failed":                           true,
+		pipeline.StatusNeedsAttention:      true,
+		pipeline.StatusNeedsReconciliation: true,
+		pipeline.StatusExpired:             true,
+		"paused":                           true,
+	}
+	require.Eventually(t, func() bool {
+		metas, err := rt2.ListRuns(context.Background())
+		if err != nil || len(metas) != runCount {
+			return false
+		}
+		for _, meta := range metas {
+			if !settled[string(meta.Status)] {
+				return false
+			}
+		}
+		return true
+	}, 60*time.Second, 20*time.Millisecond,
+		"all %d recovered runs must settle as terminal or needs-*", runCount)
+
+	require.Greater(t, peak.Load(), int64(1), "the hold stage must actually observe concurrent recovery segments")
+	require.LessOrEqual(t, peak.Load(), int64(maxActive),
+		"peak concurrent segments must respect Options.MaxActiveRuns")
+
+	// INV-2 still holds for the recovery path: one provider effect per key.
+	for _, key := range gateProvider.Keys() {
+		require.LessOrEqual(t, gateProvider.EffectCount(key), 1, "at most one effect per key")
+	}
+	require.Equal(t, runCount, gateProvider.TotalEffects(),
+		"each run performed its first effect exactly once before the crash")
 }
 
 // ---------------------------------------------------------------------------

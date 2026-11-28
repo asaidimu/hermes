@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -42,12 +43,22 @@ func isBlockedIP(ip net.IP) bool {
 		ip.IsMulticast()
 }
 
-// ssrfGuardDisabledForTests lets this package's own tests dial a local
-// httptest server (which necessarily binds to a loopback address) without
-// weakening the guard for real workflow runs. It is unexported, so nothing
-// outside this package can touch it, and defaults to false (guard active).
-// See TestRunAgainstTestServer and friends in http_test.go.
-var ssrfGuardDisabledForTests = false
+// ssrfGuardDisabledForTests lets tests dial a local httptest server (which
+// necessarily binds to a loopback address) without weakening the guard for
+// real workflow runs. An atomic bool keeps the dialer's Control hook race-free
+// when the flag is restored while connections are being closed. It defaults
+// to false (guard active). See TestRunAgainstTestServer and
+// AllowLoopbackForTests.
+var ssrfGuardDisabledForTests atomic.Bool
+
+// AllowLoopbackForTests temporarily disables the SSRF dial guard and returns
+// the restore function. It exists solely so cross-package gate tests can use
+// httptest.NewServer; production code must never call it. The guard is
+// process-wide, so callers must not run tests in parallel.
+func AllowLoopbackForTests() func() {
+	ssrfGuardDisabledForTests.Store(true)
+	return func() { ssrfGuardDisabledForTests.Store(false) }
+}
 
 // safeDialer's Control hook runs after DNS resolution but before the TCP
 // connection is established, receiving the actual numeric address about to
@@ -62,7 +73,7 @@ var safeDialer = &net.Dialer{
 	Timeout:   30 * time.Second,
 	KeepAlive: 30 * time.Second,
 	Control: func(network, address string, c syscall.RawConn) error {
-		if ssrfGuardDisabledForTests {
+		if ssrfGuardDisabledForTests.Load() {
 			return nil
 		}
 		host, _, err := net.SplitHostPort(address)
@@ -98,6 +109,28 @@ type HTTPParam struct {
 	Value string `config:"value"`
 }
 
+// ResponseTooLargeError is the typed failure for a response exceeding the
+// node's configured cap (spec PE-G8). The engine and hosts can classify it
+// without parsing the message.
+type ResponseTooLargeError struct {
+	Limit    int64
+	Observed int64
+}
+
+func (e *ResponseTooLargeError) Error() string {
+	return fmt.Sprintf("HTTP node: response size %d exceeds cap of %d bytes", e.Observed, e.Limit)
+}
+
+// HostNotAllowedError is the typed failure for a destination outside the
+// configured host allow-list (spec PE-G8).
+type HostNotAllowedError struct {
+	Host string
+}
+
+func (e *HostNotAllowedError) Error() string {
+	return fmt.Sprintf("HTTP node security block: host %q is not in the allow-list", e.Host)
+}
+
 type HTTPConfig struct {
 	Method       string      `config:"method" anansi:"default=GET"`
 	URL          string      `config:"url"`
@@ -108,6 +141,12 @@ type HTTPConfig struct {
 	ResponseType string      `config:"responseType" anansi:"default=json"`
 	ThrowOnError bool        `config:"throwOnError" anansi:"default=true"`
 	TimeoutMs    float64     `config:"timeoutMs" anansi:"default=30000"`
+	// AllowedHosts, when non-empty, restricts destinations to these hosts.
+	// Entries may be exact hostnames or ".suffix" domain suffixes. The SSRF
+	// guard still applies to every resolved address.
+	AllowedHosts []string `config:"allowedHosts"`
+	// MaxResponseBytes caps the response body read (0: the 32 MB default).
+	MaxResponseBytes float64 `config:"maxResponseBytes"`
 }
 
 var Node = nodekit.Define(nodekit.TypedDefinition[HTTPConfig]{
@@ -188,11 +227,14 @@ func run(ctx context.Context, nCtx *nodekit.TypedRunContext[HTTPConfig]) (store.
 	}
 	urlObj.RawQuery = q.Encode()
 
-	if privateIPRegex.MatchString(urlObj.Hostname()) {
+	if privateIPRegex.MatchString(urlObj.Hostname()) && !ssrfGuardDisabledForTests.Load() {
 		return nil, fmt.Errorf(
 			`HTTP node security block: Restricted access to private network namespace %q`,
 			urlObj.Hostname(),
 		)
+	}
+	if !hostAllowed(urlObj.Hostname(), cfg.AllowedHosts) {
+		return nil, &HostNotAllowedError{Host: urlObj.Hostname()}
 	}
 
 	lowercasedHeaders := make(map[string]string, len(processedHeaders))
@@ -253,10 +295,16 @@ func run(ctx context.Context, nCtx *nodekit.TypedRunContext[HTTPConfig]) (store.
 
 	// @note #review-20260822-037 issue P1 resolved status=resolved priority=P1 tags=#review,#bug : Unbounded response body read
 	//
-	// Resolved: Limit response body reading to maxResponseBodyBytes (32MB) using io.LimitReader.
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
+	// Resolved: Limit response body reading to the effective cap (the 32 MB
+	// default, or the node's configured maxResponseBytes) and fail with a
+	// typed error when the body exceeds it (spec PE-G8).
+	capBytes := int64(maxResponseBodyBytes)
+	if cfg.MaxResponseBytes > 0 && cfg.MaxResponseBytes < float64(capBytes) {
+		capBytes = int64(cfg.MaxResponseBytes)
+	}
+	respBody, err := readCapped(resp.Body, capBytes)
 	if err != nil {
-		return nil, fmt.Errorf("HTTP node: request failed - %v", err)
+		return nil, err
 	}
 
 	var data any
@@ -290,4 +338,44 @@ func run(ctx context.Context, nCtx *nodekit.TypedRunContext[HTTPConfig]) (store.
 	}
 
 	return nodekit.PatchMutator(map[string]any{key: result}), nil
+}
+
+// hostAllowed reports whether host matches any entry in the allow-list. An
+// empty list allows every host (subject to the SSRF guard). Entries beginning
+// with "." match that suffix; all comparisons are case-insensitive.
+func hostAllowed(host string, allowed []string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	for _, raw := range allowed {
+		entry := strings.ToLower(strings.TrimSpace(raw))
+		if entry == "" {
+			continue
+		}
+		if entry == host {
+			return true
+		}
+		if strings.HasPrefix(entry, ".") && strings.HasSuffix(host, entry) {
+			return true
+		}
+		if strings.HasSuffix(host, "."+entry) {
+			return true
+		}
+	}
+	return false
+}
+
+// readCapped reads at most capBytes+1 bytes; one extra byte is enough to
+// distinguish an over-cap response from an exactly-sized one without loading
+// the whole body.
+func readCapped(r io.Reader, capBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, capBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("HTTP node: request failed - %v", err)
+	}
+	if int64(len(data)) > capBytes {
+		return nil, &ResponseTooLargeError{Limit: capBytes, Observed: int64(len(data))}
+	}
+	return data, nil
 }

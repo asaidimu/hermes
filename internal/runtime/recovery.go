@@ -70,7 +70,9 @@ func (rt *WorkflowRuntime) rebuildCapability(ctx context.Context, runID string, 
 		}
 		return nil, false
 	}
-	walk := replay.NewReplayer(rt.actionLog, definitionResolver).Rebuild
+	replayer := replay.NewReplayer(rt.actionLog, definitionResolver)
+	replayer.SetBlobStore(rt.blobStore)
+	walk := replayer.Rebuild
 
 	// v2.1 H2.2: the fold-snapshot fast path, wrapped AROUND the walk.
 	// The gate (foldsnapshot.go) is fail-closed: any doubt → the walk,
@@ -102,16 +104,23 @@ func (rt *WorkflowRuntime) resumeRunContext(
 	wfHash string,
 ) (*pipeline.RunContextImpl, bool) {
 	factory := pipeline.NewFactory(pdef, pipeline.FactoryOptions{
-		Logger:       rt.logger,
-		ActionLog:    rt.actionLog,
-		Rebuild:      rebuild,
-		RerunIndex:   rerunIndex,
-		RunEnv:       rt.env,
-		SecretLookup: rt.secretLookup(),
-		WorkflowHash: wfHash,
-		LogPolicy:    rt.logPolicy,
-		Classifier:   rt.classifier,
-		CrashHook:    rt.crashHook,
+		Logger:             rt.logger,
+		ActionLog:          rt.actionLog,
+		Rebuild:            rebuild,
+		RerunIndex:         rerunIndex,
+		RunEnv:             rt.env,
+		SecretLookup:       rt.secretLookup(),
+		WorkflowHash:       wfHash,
+		LogPolicy:          rt.logPolicy,
+		Classifier:         rt.classifier,
+		CrashHook:          rt.crashHook,
+		Interceptors:       rt.interceptors,
+		Authorizer:         rt.authorizer,
+		RequireAuthorizer:  rt.requireAuthorizer,
+		Meters:             rt.meters,
+		BlobStore:          rt.blobStore,
+		BlobThresholdBytes: rt.blobThresholdBytes,
+		ChildLauncher:      rt.childLauncher,
 	})
 
 	if rebuild != nil {

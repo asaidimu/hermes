@@ -52,6 +52,16 @@ const (
 	// (non-strict) workflows are unaffected. Hosts clear the gate with
 	// BootComplete; an override is logged.
 	ErrCodeSafeBoot = "SAFE_BOOT"
+	// ErrCodeApprovalRequired (spec PE-G2): a pre-effect authoriser returned
+	// needs-approval; the run parks through the pause machinery until a host
+	// approves it. Not a failure and never an implicit retry.
+	ErrCodeApprovalRequired = "APPROVAL_REQUIRED"
+	// ErrCodeLimitExceeded (spec PE-G3/PE-G6): a metered reservation would
+	// exceed its configured limit; refused before the work starts.
+	ErrCodeLimitExceeded = "LIMIT_EXCEEDED"
+	// ErrCodeAttributeLimit (spec PE-G5): typed attributes on a log entry or
+	// event exceed the engine's size budget.
+	ErrCodeAttributeLimit = "ATTRIBUTE_LIMIT"
 )
 
 // Standard Predefined Errors

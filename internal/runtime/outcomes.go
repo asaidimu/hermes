@@ -444,13 +444,52 @@ func (rt *WorkflowRuntime) pruneLogIfConfigured() {
 	if !ok {
 		return
 	}
-	n, err := pruner.PruneRuns(context.Background(), time.Now().Add(-rt.maxLogAge))
+	cutoff := time.Now().Add(-rt.maxLogAge)
+	// PE-G4: payloads referenced by entries about to be pruned go with
+	// them. The sweep is best-effort and cold-path only; a missing log
+	// capability or a failed read never blocks the main prune.
+	rt.deleteBlobsOlderThan(context.Background(), cutoff)
+	n, err := pruner.PruneRuns(context.Background(), cutoff)
 	if err != nil {
 		rt.logger.Warn("retention: action-log prune failed", "error", err)
 		return
 	}
 	if n > 0 {
 		rt.logger.Info("retention: pruned terminal runs from the action log", "runs", n, "maxLogAge", rt.maxLogAge)
+	}
+}
+
+// deleteBlobsOlderThan releases PE-G4 payloads whose owning log attempts
+// are terminal and older than the retention horizon. It mirrors the
+// pruner's "whole terminal runs only" rule; paused/in-flight logs are never
+// touched because they are still resume payloads.
+func (rt *WorkflowRuntime) deleteBlobsOlderThan(ctx context.Context, cutoff time.Time) {
+	if rt.blobStore == nil {
+		return
+	}
+	enumerator, ok := rt.actionLog.(actionlog.RunEnumerator)
+	if !ok {
+		return
+	}
+	refs, err := enumerator.Runs(ctx)
+	if err != nil {
+		return
+	}
+	for _, ref := range refs {
+		entries, err := rt.actionLog.All(ctx, ref.RunID, ref.RerunIndex)
+		if err != nil || len(entries) == 0 {
+			continue
+		}
+		last := entries[len(entries)-1]
+		if last.Timestamp.After(cutoff) {
+			continue
+		}
+		if last.Kind != actionlog.KindPipelineCompleted && last.Kind != actionlog.KindPipelineFailed {
+			continue
+		}
+		if err := pipeline.DeleteBlobsForEntries(ctx, rt.blobStore, entries); err != nil {
+			rt.logger.Warn("retention: blob cleanup failed", "runId", ref.RunID, "error", err)
+		}
 	}
 }
 

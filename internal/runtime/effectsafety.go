@@ -93,16 +93,30 @@ func (rt *WorkflowRuntime) reexecuteRun(record *workflowRecord, runID, triggerID
 		return RunResult{RunID: runID, Status: "failed", Error: core.NewSystemError(core.ErrCodeNotFound, "workflow no longer registered for run "+runID)}
 	}
 	// H5: the global segment gate — recovery retries occupy the same
-	// budget as fresh runs.
+	// budget as fresh runs. Unlike a rejected fresh run, a rejected
+	// recovery already has a durable identity and log history; leave it
+	// observable as needs-attention so it is never stranded in
+	// "recording" forever (P3-G5).
 	ok, release := rt.acquireRunSegment()
 	if !ok {
-		return RunResult{
+		result := RunResult{
 			RunID:      runID,
 			WorkflowID: record.workflow.ID,
-			Status:     "failed",
+			TriggerID:  triggerID,
+			PipelineID: pipelineID,
+			Status:     pipeline.StatusNeedsAttention,
 			Error: core.NewSystemError(core.ErrCodeConflict,
 				"global run gate: Options.MaxActiveRuns concurrently executing segments reached"),
 		}
+		if !rt.shuttingDown.Load() {
+			rt.mu.Lock()
+			rt.outcomes[runID] = result
+			rt.mu.Unlock()
+			rt.setRunStatus(runID, pipeline.StatusNeedsAttention)
+			rt.scheduler.Cancel(runID)
+			rt.watchService.OnRunEnded(runID)
+		}
+		return result
 	}
 	defer release()
 
@@ -123,16 +137,23 @@ func (rt *WorkflowRuntime) reexecuteRun(record *workflowRecord, runID, triggerID
 	wfHash := pipeline.WorkflowFingerprint(record.workflow)
 
 	factory := pipeline.NewFactory(pdef, pipeline.FactoryOptions{
-		Logger:       rt.logger,
-		ActionLog:    rt.actionLog,
-		Rebuild:      rebuild,
-		RerunIndex:   rerunIndex,
-		RunEnv:       rt.env,
-		SecretLookup: rt.secretLookup(),
-		WorkflowHash: wfHash,
-		LogPolicy:    rt.logPolicy,
-		Classifier:   rt.classifier,
-		CrashHook:    rt.crashHook,
+		Logger:             rt.logger,
+		ActionLog:          rt.actionLog,
+		Rebuild:            rebuild,
+		RerunIndex:         rerunIndex,
+		RunEnv:             rt.env,
+		SecretLookup:       rt.secretLookup(),
+		WorkflowHash:       wfHash,
+		LogPolicy:          rt.logPolicy,
+		Classifier:         rt.classifier,
+		CrashHook:          rt.crashHook,
+		Interceptors:       rt.interceptors,
+		Authorizer:         rt.authorizer,
+		RequireAuthorizer:  rt.requireAuthorizer,
+		Meters:             rt.meters,
+		BlobStore:          rt.blobStore,
+		BlobThresholdBytes: rt.blobThresholdBytes,
+		ChildLauncher:      rt.childLauncher,
 	})
 
 	// A fresh store: the rebuild path reconstructs state from the log; the
@@ -448,6 +469,7 @@ func (rt *WorkflowRuntime) ReconcileRun(ctx context.Context, runID string) RunRe
 	}
 	var reconcileState map[string]any
 	if rp := replay.NewReplayer(rt.actionLog, resolveDef); rp != nil {
+		rp.SetBlobStore(rt.blobStore)
 		if state, serr := rp.StateAt(ctx, runID, pdef.ID, replay.StepAddress{}); serr == nil {
 			reconcileState = state
 		}
