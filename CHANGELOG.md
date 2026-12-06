@@ -1,3 +1,26 @@
+# [1.4.0](https://github.com/asaidimu/hermes/compare/v1.3.0...v1.4.0) (2026-12-06)
+
+
+### Bug Fixes
+
+* **deps:** update go-anansi dependency and schema imports ([fd4f707](https://github.com/asaidimu/hermes/commit/fd4f707cdda2bcb815189951d1a3ead7a72d457b))
+* **examples:** process-recovery scenario 3 expects needs-reconciliation ([f5ba92e](https://github.com/asaidimu/hermes/commit/f5ba92ebabbd9fa560c18d947632d3baf9942750))
+* **pipeline:** Phase 0 correctness fixes and the P1-G7 taxonomy ([7238731](https://github.com/asaidimu/hermes/commit/72387318c1acbeed5ec9933e82f4c2563f2cd150))
+
+
+### Features
+
+* **fixtures:** T0 test infrastructure and actionlog effect-safety extensions ([932db78](https://github.com/asaidimu/hermes/commit/932db7899691b2b6326a8b8186a58b591f2c4413))
+* **gates:** complete remaining refactor gates and docs ([c217cbb](https://github.com/asaidimu/hermes/commit/c217cbb480cd61b0436d7f561ae89d474d082a16))
+* **gates:** complete the Phase 1 effect-safety gates (P1-G4/G6/G8/G9) ([def1252](https://github.com/asaidimu/hermes/commit/def1252d39498a7561244375b5bd7012f385309a))
+* **p4-g1:** compensation registry (saga) gate ([f84947f](https://github.com/asaidimu/hermes/commit/f84947f297d74a3c3e090df9e462a276192b42b1))
+* **p4-g4:** graceful shutdown with segment drain ([d83b810](https://github.com/asaidimu/hermes/commit/d83b810fce8378c06a1a07b2361f0c1564e7b2ec))
+* **p4-g5:** safe boot gate for strict-profile workflows ([8fb29ed](https://github.com/asaidimu/hermes/commit/8fb29ed2618ab585f1ee2b18239395c9c3cb101a))
+* **phase2:** durable inbox, pause-timeout reconciliation, numeric fidelity, strict drift default ([38a8a7c](https://github.com/asaidimu/hermes/commit/38a8a7c1aed004028921f45d78daef8e26bca81f))
+* **phase3:** recovery backoff, circuit breakers, operator overrides, run deadlines ([ae1ffa6](https://github.com/asaidimu/hermes/commit/ae1ffa641eb694988cc68e9a38cbeb977d7475dd))
+* **phase4,cross:** hash chain and instance lock gates, docs match, engine neutrality ([3fd70bf](https://github.com/asaidimu/hermes/commit/3fd70bff96c7a421d4aa0fd42304027d3e4d4148))
+* **pipeline:** effect-safety execution core (spec Phase 1) ([e295984](https://github.com/asaidimu/hermes/commit/e2959847edcf6df998e06af59a1e8df305e0b8d9))
+
 # [1.3.0](https://github.com/asaidimu/hermes/compare/v1.2.1...v1.3.0) (2026-11-07)
 
 
