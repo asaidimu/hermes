@@ -573,7 +573,6 @@ func TestGate_P4_G4_GracefulShutdown(t *testing.T) {
 	})
 }
 
-
 // ---------------------------------------------------------------------------
 // P4-G5: Safe boot
 // ---------------------------------------------------------------------------
@@ -623,9 +622,9 @@ func TestGate_P4_G5_SafeBoot(t *testing.T) {
 
 		strictDone := make(chan runtime.RunResult, 1)
 		require.NoError(t, rt.Register(simpleWF("wf-strict"), runtime.RegisterOptions{
-			Mode:         runtime.Mode{Type: "transient"},
+			Mode:          runtime.Mode{Type: "transient"},
 			StrictProfile: true,
-			OnComplete:   func(r runtime.RunResult) { strictDone <- r },
+			OnComplete:    func(r runtime.RunResult) { strictDone <- r },
 		}))
 		rt.Bus().Emit(context.Background(), runtime.ManualEvent, events.PipelineEvent{Payload: map[string]any{}})
 
