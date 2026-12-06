@@ -41,12 +41,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/asaidimu/go-anansi/v8/core/data"
 	"github.com/asaidimu/go-anansi/v8/core/document"
+	"github.com/asaidimu/go-anansi/v8/core/encoding/anansi"
 	"github.com/asaidimu/go-anansi/v8/core/persistence/base"
 	pevents "github.com/asaidimu/go-anansi/v8/core/persistence/events"
 	"github.com/asaidimu/go-anansi/v8/core/persistence/persistence"
 	"github.com/asaidimu/go-anansi/v8/core/query/native"
+	"github.com/asaidimu/go-anansi/v8/core/schema"
 	sqliteExecutor "github.com/asaidimu/go-anansi/v8/sqlite/executor"
 	sqliteQuery "github.com/asaidimu/go-anansi/v8/sqlite/query"
 	rootutils "github.com/asaidimu/go-anansi/v8/utils"
@@ -85,7 +86,7 @@ type IPCMessage struct {
 // ---------------------------------------------------------------------------
 
 func mustDocPool() *document.DocumentPool {
-	raw, err := data.ExtractDTOSchemaDirect(&IPCMessage{})
+	raw, err := schema.SchemaFrom[IPCMessage]()
 	if err != nil {
 		fatal("schema extract: %v", err)
 	}
@@ -101,7 +102,7 @@ func writeMsg(w io.Writer, pool *document.DocumentPool, m IPCMessage) error {
 	if err != nil {
 		return err
 	}
-	wire, err := doc.ToAnansi(0)
+	wire, err := anansi.Marshal(doc)
 	if err != nil {
 		return err
 	}
@@ -124,7 +125,12 @@ func readMsg(r *bufio.Reader, pool *document.DocumentPool) (IPCMessage, error) {
 	if _, err := io.ReadFull(r, wire); err != nil {
 		return m, err
 	}
-	doc, err := pool.FromAnansi(wire)
+	doc, err := pool.New()
+	if err != nil {
+		return m, err
+	}
+	err = anansi.Unmarshal(wire, doc)
+	// doc, err := pool.FromAnansi(wire)
 	if err != nil {
 		return m, err
 	}

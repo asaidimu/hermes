@@ -15,6 +15,7 @@ import (
 	"github.com/asaidimu/go-anansi/v8/core/persistence/base"
 	anansicollection "github.com/asaidimu/go-anansi/v8/core/persistence/collection"
 	"github.com/asaidimu/go-anansi/v8/core/query"
+	"github.com/asaidimu/go-anansi/v8/core/schema"
 	"github.com/asaidimu/go-anansi/v8/core/schema/definition"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -105,7 +106,7 @@ func NewAnansiStore(ctx context.Context, persist base.Persistence, collectionNam
 // missing, and returns its typed model collection. Shared by the entries
 // collection and the fold-snapshot side collection (H2.1).
 func ensureCollection[P anansicollection.ModelIdentity](ctx context.Context, persist base.Persistence, name string, dto P) (*anansicollection.ModelCollection[P], error) {
-	schemaBytes, err := data.ExtractDTOSchemaDirect(dto)
+	schemaBytes, err := schema.ExtractDTOSchemaDirect(dto)
 	if err != nil {
 		return nil, err
 	}

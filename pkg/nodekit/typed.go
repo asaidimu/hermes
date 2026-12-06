@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/asaidimu/go-anansi/v8/core/data"
 	"github.com/asaidimu/go-anansi/v8/core/document"
+	"github.com/asaidimu/go-anansi/v8/core/schema"
 	"go.uber.org/zap"
 
 	"github.com/asaidimu/hermes/pkg/pipeline"
@@ -121,7 +121,7 @@ type TypedDefinition[C any] struct {
 // The returned NodeDefinition is ready for Register — the engine never sees C.
 func Define[C any](def TypedDefinition[C]) NodeDefinition {
 	var zero C
-	schemaJSON, err := data.ExtractDTOSchemaDirectWithTag(&zero, "config")
+	schemaJSON, err := schema.ExtractDTOSchemaDirectWithTag(&zero, "config")
 	if err != nil {
 		panic(fmt.Sprintf("nodekit.Define[%s]: failed to derive config schema: %v", def.Kind, err))
 	}

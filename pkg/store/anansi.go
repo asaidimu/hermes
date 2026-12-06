@@ -8,6 +8,7 @@ import (
 	"github.com/asaidimu/go-anansi/v8/core/data"
 	"github.com/asaidimu/go-anansi/v8/core/persistence/base"
 	anansicollection "github.com/asaidimu/go-anansi/v8/core/persistence/collection"
+	"github.com/asaidimu/go-anansi/v8/core/schema"
 	"github.com/asaidimu/go-anansi/v8/core/schema/definition"
 	"go.uber.org/zap"
 )
@@ -32,7 +33,7 @@ func NewAnansiStateCollection(ctx context.Context, persist base.Persistence, col
 		_ = data.ConfigureDocumentFactory(data.DocumentFactoryConfig{}, nil)
 	})
 
-	schemaBytes, err := data.ExtractDTOSchemaDirect(&PipelineState{})
+	schemaBytes, err := schema.ExtractDTOSchemaDirect(&PipelineState{})
 	if err != nil {
 		return nil, err
 	}
