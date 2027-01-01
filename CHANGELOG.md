@@ -1,3 +1,10 @@
+## [1.4.1](https://github.com/asaidimu/hermes/compare/v1.4.0...v1.4.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **actionlog:** update side collection names and schema extraction in anansi store ([013a987](https://github.com/asaidimu/hermes/commit/013a987bf1125fbf1b52c18ed7eec5e5e5c67683))
+
 # [1.4.0](https://github.com/asaidimu/hermes/compare/v1.3.0...v1.4.0) (2026-12-06)
 
 
