@@ -85,16 +85,23 @@ func NewAnansiStore(ctx context.Context, persist base.Persistence, collectionNam
 		return nil, err
 	}
 
+	// @note #i452mg issue : Hidden Collections
+	//
+	// These two collections are created implicitly, but their creation is not
+	// visible to the caller.  One issue that this has caused is, in a system
+	// where nomenclature determines what is considered hidden, these were falling
+	// through
+
 	// v2.1 H2.1: the fold-snapshot side collection, created alongside the
 	// entries. Separate collection — snapshots must never appear in
 	// All/Count/Runs (they are a derived cache, invisible to the fold).
-	snapModels, err := ensureCollection[*FoldSnapshotDoc](ctx, persist, collectionName+"_fold_snapshots", &FoldSnapshotDoc{})
+	snapModels, err := ensureCollection[*FoldSnapshotDoc](ctx, persist, collectionName+"_fold_snapshots_", &FoldSnapshotDoc{})
 	if err != nil {
 		return nil, err
 	}
 
 	// P4-G2: the chain-head side collection (one anchor document per run).
-	headModels, err := ensureCollection[*ChainHeadDoc](ctx, persist, collectionName+"_chain_heads", &ChainHeadDoc{})
+	headModels, err := ensureCollection[*ChainHeadDoc](ctx, persist, collectionName+"_chain_heads_", &ChainHeadDoc{})
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +113,7 @@ func NewAnansiStore(ctx context.Context, persist base.Persistence, collectionNam
 // missing, and returns its typed model collection. Shared by the entries
 // collection and the fold-snapshot side collection (H2.1).
 func ensureCollection[P anansicollection.ModelIdentity](ctx context.Context, persist base.Persistence, name string, dto P) (*anansicollection.ModelCollection[P], error) {
-	schemaBytes, err := schema.ExtractDTOSchemaDirect(dto)
+	schemaBytes, err := schema.SchemaFrom[P]()
 	if err != nil {
 		return nil, err
 	}
